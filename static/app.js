@@ -4,14 +4,17 @@ const { useEffect, useState, useRef } = React;
 // ==============================================================================
 // Global Map Handlers
 // ==============================================================================
+window.escapeHtml = (str) => String(str || '').replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+
 window.generatePopupHtml = (item) => {
-  const safeTitle = String(item.title).replace(/[<>&]/g, '');
-  const safeLoc = String(item.location || '').replace(/[<>&]/g, '');
+  const safeTitle = window.escapeHtml(item.title);
+  const safeLoc = window.escapeHtml(item.location);
+  const safeType = window.escapeHtml(item.type);
   
   let html = `<div style="font-family: inherit; font-size: 14px; min-width: 180px;">
     <strong style="font-size: 15px; display: block; margin-bottom: 4px;">${safeTitle}</strong>
     <p style="margin: 0 0 4px; color: #64748b;">${safeLoc}</p>
-    <p style="margin: 0 0 12px; font-size: 12px; color: #64748b; text-transform: capitalize;">${item.type}</p>
+    <p style="margin: 0 0 12px; font-size: 12px; color: #64748b; text-transform: capitalize;">${safeType}</p>
   `;
 
   if (item.type === 'INITIATIVE') {
@@ -761,6 +764,12 @@ async function apiRequest(url, options = {}) {
 }
 
 function ModalFrame({ title, onClose, children }) {
+  useEffect(() => {
+    const handleEsc = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [onClose]);
+  
   return h('div', { className: 'modal-backdrop', onMouseDown: e => { if (e.target === e.currentTarget) onClose(); } },
     h('div', { className: 'modal-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
       h('div', { className: 'modal-header' },

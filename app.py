@@ -322,6 +322,16 @@ def init_db():
     );
     ''')
 
+    # Performance Indexes
+    conn.executescript('''
+    CREATE INDEX IF NOT EXISTS idx_posts_community ON posts(community_id);
+    CREATE INDEX IF NOT EXISTS idx_posts_tracking ON posts(tracking_id);
+    CREATE INDEX IF NOT EXISTS idx_inits_community ON initiatives(community_id);
+    CREATE INDEX IF NOT EXISTS idx_user_comms_user ON user_communities(user_id);
+    CREATE INDEX IF NOT EXISTS idx_user_comms_comm ON user_communities(community_id);
+    CREATE INDEX IF NOT EXISTS idx_post_support_post ON post_support(post_id);
+    ''')
+
     # Safe auto-migration for existing SQLite columns
     def ensure_column(table, col, col_type):
         try:
