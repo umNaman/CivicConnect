@@ -936,17 +936,25 @@ def get_posts():
     post_type = request.args.get('type')
     community_id = request.args.get('community_id')
 
-    query = 'SELECT * FROM posts WHERE 1=1'
+    query = 'SELECT p.*, c.name as community_name FROM posts p JOIN communities c ON p.community_id = c.id WHERE 1=1'
     params = []
 
     if post_type and post_type != 'ALL':
-        query += ' AND type=?'
+        query += ' AND p.type=?'
         params.append(post_type.upper())
+        
     if community_id:
-        query += ' AND community_id=?'
+        query += ' AND p.community_id=?'
         params.append(int(community_id))
+    else:
+        user = get_current_user()
+        if user and user.get('role') not in ('Authority', 'Admin'):
+            query += ' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+            params.append(user['id'])
+        elif not user:
+            query += ' AND c.status="Approved"'
 
-    query += ' ORDER BY id DESC'
+    query += ' ORDER BY p.id DESC'
     rows = conn.execute(query, params).fetchall()
     conn.close()
 
@@ -1009,6 +1017,8 @@ def create_post():
 
     if not title or not description or not (public_location or exact_location):
         return jsonify({'error': 'Title, description and location are required.'}), 400
+    if len(title) > 200 or len(description) > 5000 or len(public_location) > 300 or len(exact_location) > 500:
+        return jsonify({'error': 'Submitted civic text exceeds the allowed length.'}), 400
 
     if not public_location:
         public_location = f"{locality}, {city}"
@@ -1063,6 +1073,10 @@ def update_post(tracking_id):
     new_status = status if status else old_status
     new_after = after_image if after_image is not None else cur_row['after_image']
     new_perm = permission_status if permission_status else cur_row['permission_status']
+
+    if new_status == 'Resolved' and not str(new_after or '').strip():
+        conn.close()
+        return jsonify({'error': 'Resolution proof is required before marking an issue resolved.'}), 400
 
     role = user.get('role')
     if role not in ('Representative', 'Authority'):
@@ -1262,10 +1276,23 @@ def schedule_initiative_from_proposal(tracking_id):
 def list_initiatives():
     conn = db()
     community_id = request.args.get('community_id')
+    
+    query = 'SELECT i.*, c.name as community_name FROM initiatives i JOIN communities c ON i.community_id = c.id WHERE 1=1'
+    params = []
+    
     if community_id:
-        rows = conn.execute('SELECT * FROM initiatives WHERE community_id=? ORDER BY id DESC', (int(community_id),)).fetchall()
+        query += ' AND i.community_id=?'
+        params.append(int(community_id))
     else:
-        rows = conn.execute('SELECT * FROM initiatives ORDER BY id DESC').fetchall()
+        user = get_current_user()
+        if user and user.get('role') not in ('Authority', 'Admin'):
+            query += ' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+            params.append(user['id'])
+        elif not user:
+            query += ' AND c.status="Approved"'
+            
+    query += ' ORDER BY i.id DESC'
+    rows = conn.execute(query, params).fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
 
@@ -1442,18 +1469,33 @@ def get_map_items():
     query_str = (request.args.get('query') or '').strip().lower()
 
     conn = db()
-    posts = conn.execute('''
-        SELECT p.* FROM posts p JOIN communities c ON c.id=p.community_id
-        WHERE c.status="Approved" ORDER BY p.id DESC
-    ''').fetchall()
-    initiatives = conn.execute('''
-        SELECT i.* FROM initiatives i JOIN communities c ON c.id=i.community_id
-        WHERE i.status IN ("Scheduled", "Ongoing") AND c.status="Approved" ORDER BY i.id DESC
-    ''').fetchall()
+    user = get_current_user()
+    posts_query = 'SELECT p.*, c.name as community_name FROM posts p JOIN communities c ON c.id=p.community_id WHERE 1=1'
+    inits_query = 'SELECT i.*, c.name as community_name FROM initiatives i JOIN communities c ON c.id=i.community_id WHERE i.status IN ("Scheduled", "Ongoing")'
+    params = []
+
+    if user and user.get('role') not in ('Authority', 'Admin'):
+        posts_query += ' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+        inits_query += ' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+        params.append(user['id'])
+    elif not user:
+        posts_query += ' AND c.status="Approved"'
+        inits_query += ' AND c.status="Approved"'
+
+    posts = conn.execute(posts_query + ' ORDER BY p.id DESC', params).fetchall()
+    initiatives = conn.execute(inits_query + ' ORDER BY i.id DESC', params).fetchall()
     communities = conn.execute('SELECT * FROM communities WHERE status="Approved" ORDER BY id ASC').fetchall()
+    user_id = user['id'] if user else None
+    
+    joined_initiatives = set()
+    if user_id:
+        joined_rows = conn.execute('SELECT initiative_id FROM initiative_volunteers WHERE user_id=?', (user_id,)).fetchall()
+        joined_initiatives = set([r['initiative_id'] for r in joined_rows])
+        
     conn.close()
 
     items = []
+
 
     # 1. Approved Communities (Navy pins)
     for c in communities:
@@ -1507,7 +1549,8 @@ def get_map_items():
             'status': init['status'],
             'community_id': init['community_id'],
             'image_url': init['image_url'],
-            'pin_color': '#10b981'  # Green
+            'pin_color': '#10b981',  # Green
+            'user_joined': init['id'] in joined_initiatives
         })
 
     # 3. Issues (Red pins)
@@ -1553,7 +1596,24 @@ def get_map_items():
 @app.get('/api/activities/recent')
 def get_recent_activities():
     conn = db()
-    rows = conn.execute('SELECT * FROM complaint_activities ORDER BY id DESC LIMIT 6').fetchall()
+    user = get_current_user()
+    query = '''
+        SELECT a.*, c.name as community_name 
+        FROM complaint_activities a 
+        JOIN posts p ON a.tracking_id = p.tracking_id
+        JOIN communities c ON p.community_id = c.id
+        WHERE 1=1
+    '''
+    params = []
+    
+    if user and user.get('role') not in ('Authority', 'Admin'):
+        query += ' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+        params.append(user['id'])
+    elif not user:
+        query += ' AND c.status="Approved"'
+
+    query += ' ORDER BY a.id DESC LIMIT 6'
+    rows = conn.execute(query, params).fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
 
@@ -1566,21 +1626,38 @@ def get_recent_activities():
 def get_stats():
     conn = db()
     community_id = request.args.get('community_id')
-    if community_id:
-        posts = [calculate_priority_and_sla(dict(r)) for r in conn.execute('SELECT * FROM posts WHERE community_id=?', (int(community_id),)).fetchall()]
-        inits = conn.execute('SELECT * FROM initiatives WHERE community_id=?', (int(community_id),)).fetchall()
-    else:
-        posts = [calculate_priority_and_sla(dict(r)) for r in conn.execute('SELECT * FROM posts').fetchall()]
-        inits = conn.execute('SELECT * FROM initiatives').fetchall()
+    user = get_current_user()
+    
+    posts_query = 'SELECT p.* FROM posts p JOIN communities c ON p.community_id = c.id WHERE 1=1'
+    inits_query = 'SELECT i.* FROM initiatives i JOIN communities c ON i.community_id = c.id WHERE 1=1'
+    vol_query = '''
+        SELECT SUM(iv.hours_logged) AS total_hours
+        FROM initiative_volunteers iv 
+        JOIN initiatives i ON i.id=iv.initiative_id
+        JOIN communities c ON i.community_id = c.id
+        WHERE 1=1
+    '''
+    params = []
     
     if community_id:
-        volunteers = conn.execute('''
-            SELECT SUM(iv.hours_logged) AS total_hours
-            FROM initiative_volunteers iv JOIN initiatives i ON i.id=iv.initiative_id
-            WHERE i.community_id=?
-        ''', (int(community_id),)).fetchone()
+        posts_query += ' AND p.community_id=?'
+        inits_query += ' AND i.community_id=?'
+        vol_query += ' AND i.community_id=?'
+        params.append(int(community_id))
     else:
-        volunteers = conn.execute('SELECT SUM(hours_logged) AS total_hours FROM initiative_volunteers').fetchone()
+        if user and user.get('role') not in ('Authority', 'Admin'):
+            posts_query += ' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+            inits_query += ' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+            vol_query += ' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id=?)'
+            params.append(user['id'])
+        elif not user:
+            posts_query += ' AND c.status="Approved"'
+            inits_query += ' AND c.status="Approved"'
+            vol_query += ' AND c.status="Approved"'
+
+    posts = [calculate_priority_and_sla(dict(r)) for r in conn.execute(posts_query, params).fetchall()]
+    inits = conn.execute(inits_query, params).fetchall()
+    volunteers = conn.execute(vol_query, params).fetchone()
     conn.close()
 
     active_issues = sum(1 for p in posts if p['type'] == 'ISSUE' and p['status'] not in ('Closed', 'Resolved'))
@@ -1640,6 +1717,8 @@ def get_user_impact():
 
 @app.post('/api/appointments')
 def create_appointment():
+    if not get_current_user():
+        return jsonify({'error': 'Authentication required. Please sign in to book an appointment.'}), 401
     data = request.get_json(force=True)
     if not all(str(data.get(k, '')).strip() for k in ('department', 'date', 'time')):
         return jsonify({'error': 'Please select department, date and time'}), 400
@@ -1654,6 +1733,8 @@ def create_appointment():
 
 @app.post('/api/payments')
 def create_payment():
+    if not get_current_user():
+        return jsonify({'error': 'Authentication required. Please sign in to record a service payment.'}), 401
     data = request.get_json(force=True)
     if not str(data.get('reference_no', '')).strip():
         return jsonify({'error': 'Enter a reference number'}), 400

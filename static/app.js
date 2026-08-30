@@ -2,6 +2,65 @@ const h = React.createElement;
 const { useEffect, useState, useRef } = React;
 
 // ==============================================================================
+// Global Map Handlers
+// ==============================================================================
+window.generatePopupHtml = (item) => {
+  const safeTitle = String(item.title).replace(/[<>&]/g, '');
+  const safeLoc = String(item.location || '').replace(/[<>&]/g, '');
+  
+  let html = `<div style="font-family: inherit; font-size: 14px; min-width: 180px;">
+    <strong style="font-size: 15px; display: block; margin-bottom: 4px;">${safeTitle}</strong>
+    <p style="margin: 0 0 4px; color: #64748b;">${safeLoc}</p>
+    <p style="margin: 0 0 12px; font-size: 12px; color: #64748b; text-transform: capitalize;">${item.type}</p>
+  `;
+
+  if (item.type === 'INITIATIVE') {
+    if (item.user_joined) {
+      html += `<button disabled style="background:#e5ece7; color:#1f2937; padding: 6px 12px; border: none; border-radius: 4px; font-weight: 600; width: 100%;">Joined</button>`;
+    } else {
+      html += `<button onclick="window.joinInitiativeFromMap(${item.db_id})" style="background:#10b981; color:white; padding: 6px 12px; border: none; border-radius: 4px; font-weight: 600; cursor: pointer; width: 100%;">Join Initiative</button>`;
+    }
+  } else if (item.type === 'ISSUE') {
+    html += `<button onclick="window.location.hash='#/issues';" style="background:#ef4444; color:white; padding: 6px 12px; border: none; border-radius: 4px; font-weight: 600; cursor: pointer; width: 100%;">View Details</button>`;
+  } else if (item.type === 'COMMUNITY') {
+    html += `<button onclick="window.location.hash='#/community'" style="background:#1e3a8a; color:white; padding: 6px 12px; border: none; border-radius: 4px; font-weight: 600; cursor: pointer; width: 100%;">View Community</button>`;
+  }
+  html += `</div>`;
+  return html;
+};
+
+window.showToast = (msg, error = false) => {
+  const t = document.createElement('div');
+  t.textContent = msg;
+  Object.assign(t.style, {
+    position: 'fixed', bottom: '20px', left: '50%', transform: 'translateX(-50%)',
+    backgroundColor: error ? '#b91c1c' : '#15803d', color: 'white',
+    padding: '12px 24px', borderRadius: '8px', zIndex: '10000',
+    fontFamily: 'system-ui, sans-serif', fontSize: '14px',
+    boxShadow: '0 4px 12px rgba(0,0,0,0.15)', transition: 'opacity 0.3s'
+  });
+  document.body.appendChild(t);
+  setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300); }, 3000);
+};
+
+window.joinInitiativeFromMap = async (id) => {
+  if (!window.currentUser) {
+    window.showToast("Please sign in to join initiatives.", true);
+    return;
+  }
+  try {
+    const res = await fetch(`/api/initiatives/${id}/join`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to join');
+    window.showToast("You successfully joined the initiative!");
+    window.dispatchEvent(new Event('refresh-all-data'));
+    window.dispatchEvent(new Event('refresh-map'));
+  } catch (err) {
+    window.showToast(err.message, true);
+  }
+};
+
+// ==============================================================================
 // Routing Map & Navigation Helpers
 // ==============================================================================
 const routes = {
@@ -103,8 +162,10 @@ function useUser() {
       const res = await fetch('/api/auth/me');
       const data = await res.json();
       setUser(data.user);
+      window.currentUser = data.user;
     } catch (e) {
       setUser(null);
+      window.currentUser = null;
     } finally {
       setLoading(false);
     }
@@ -114,6 +175,7 @@ function useUser() {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
       setUser(null);
+      window.currentUser = null;
       window.dispatchEvent(new Event('refresh-all-data'));
     } catch (e) {}
   }
@@ -459,6 +521,7 @@ function App() {
     // Modals
     showRaiseModal && h(RaiseModal, { 
       user, 
+      communities,
       currentCommunity,
       initialType: raiseDefaultType, 
       onClose: () => setShowRaiseModal(false), 
@@ -493,12 +556,11 @@ function Dashboard({ user, currentCommunity, requireAuth, onOpenRaise }) {
   const [activities, setActivities] = useState([]);
 
   async function loadDashboard() {
-    const communityQuery = currentCommunity && currentCommunity.id ? `?community_id=${currentCommunity.id}` : '';
     try {
       const [statsRes, postsRes, initiativesRes, activitiesRes] = await Promise.all([
-        fetch(`/api/stats${communityQuery}`),
-        fetch(`/api/posts${communityQuery}`),
-        fetch(`/api/initiatives${communityQuery}`),
+        fetch('/api/stats'),
+        fetch('/api/posts'),
+        fetch('/api/initiatives'),
         fetch('/api/activities/recent')
       ]);
       if (!statsRes.ok || !postsRes.ok || !initiativesRes.ok || !activitiesRes.ok) {
@@ -527,7 +589,7 @@ function Dashboard({ user, currentCommunity, requireAuth, onOpenRaise }) {
       window.removeEventListener('refresh-posts', loadDashboard);
       window.removeEventListener('refresh-all-data', loadDashboard);
     };
-  }, [currentCommunity && currentCommunity.id]);
+  }, [user && user.id]);
 
   const kpis = [
     ['issues', 'green', stats.active_issues, 'Active Issues', 'From SQLite'],
@@ -573,20 +635,20 @@ function Dashboard({ user, currentCommunity, requireAuth, onOpenRaise }) {
                   h('p', { className: 'post-item-title' }, post.title),
                   h('span', { className: `badge ${post.type.toLowerCase()}` }, post.type === 'ISSUE' ? 'Issue' : post.type === 'PROPOSAL' ? 'Proposal' : 'Update')
                 ),
-                h('p', { className: 'post-item-sub' }, `By ${post.author_name} • ${post.support_count} ${post.type === 'ISSUE' ? 'people affected' : 'supporters'}`)
+                h('p', { className: 'post-item-sub' }, `${post.community_name} • By ${post.author_name} • ${post.support_count} ${post.type === 'ISSUE' ? 'people affected' : 'supporters'}`)
               )
             ),
             h('div', { className: 'post-item-right' },
               h('span', { className: `badge status-${String(post.status).toLowerCase().replaceAll(' ', '-')}` }, post.status)
             )
-          )) : h('div', { className: 'empty-state-card' }, h('p', { className: 'empty-state-desc' }, 'No civic posts in this community yet.')))
+          )) : h('div', { className: 'empty-state-card' }, h('p', { className: 'empty-state-desc' }, 'No civic posts in your communities yet.')))
         ),
         h('section', { className: 'dash-card' },
           h('div', { className: 'dash-card-header' },
             h('h2', { className: 'dash-card-title' }, 'Civic Activity Map'),
             h('button', { className: 'dash-card-link', onClick: () => go('activity-map') }, 'View Full Map')
           ),
-          h(DashboardMap, { communityId: currentCommunity && currentCommunity.id })
+          h(DashboardMap, { communityId: null })
         )
       ),
       h('div', { className: 'dash-right-col' },
@@ -596,7 +658,7 @@ function Dashboard({ user, currentCommunity, requireAuth, onOpenRaise }) {
             h('div', { className: `update-icon-box ${['green', 'amber', 'blue'][index % 3]}` }, h(Icon, { name: 'check', size: 15 })),
             h('div', null,
               h('p', { className: 'update-text' }, activity.description),
-              h('div', { className: 'update-time' }, activity.created_at)
+              h('div', { className: 'update-time' }, `${activity.community_name} • ${activity.created_at}`)
             )
           )) : h('p', { className: 'post-item-sub' }, 'No recent updates.')
         ),
@@ -615,7 +677,7 @@ function Dashboard({ user, currentCommunity, requireAuth, onOpenRaise }) {
             h('div', { className: 'event-date-box' }, 'CIVIC'),
             h('div', { className: 'event-info' },
               h('p', { className: 'event-title' }, init.title),
-              h('p', { className: 'event-time' }, init.date_time)
+              h('p', { className: 'event-time' }, `${init.community_name} • ${init.date_time}`)
             )
           ))
         )
@@ -669,12 +731,17 @@ function DashboardMap({ communityId }) {
         attribution: '&copy; OpenStreetMap contributors', maxZoom: 19
       }).addTo(map);
       items.filter(item => Number.isFinite(item.lat) && Number.isFinite(item.lng)).slice(0, 30).forEach(item => {
-        window.L.marker([item.lat, item.lng]).addTo(map).bindPopup(`<strong>${String(item.title).replace(/[<>&]/g, '')}</strong><br>${String(item.location || '').replace(/[<>&]/g, '')}`);
+        window.L.marker([item.lat, item.lng]).addTo(map).bindPopup(window.generatePopupHtml(item));
       });
       setTimeout(() => map.invalidateSize(), 0);
     }
     renderMap().catch(() => {});
+    const refreshHandler = () => renderMap().catch(() => {});
+    window.addEventListener('refresh-all-data', refreshHandler);
+    window.addEventListener('refresh-map', refreshHandler);
     return () => {
+      window.removeEventListener('refresh-all-data', refreshHandler);
+      window.removeEventListener('refresh-map', refreshHandler);
       cancelled = true;
       if (mapRef.current) {
         mapRef.current.remove();
@@ -750,19 +817,35 @@ function AuthModal({ defaultRegister, onClose, onAuthSuccess }) {
   );
 }
 
-function RaiseModal({ currentCommunity, initialType, onClose, onSuccess }) {
-  const [form, setForm] = useState({ type: initialType, title: '', description: '', category: 'General', locality: currentCommunity.locality || '', city: currentCommunity.city || '', public_location: '', exact_location: '' });
+function RaiseModal({ user, communities, currentCommunity, initialType, onClose, onSuccess }) {
+  const joinedCommunities = (communities || []).filter(c => user && user.communities && user.communities.includes(c.id));
+  const [form, setForm] = useState({ 
+    type: initialType, 
+    community_id: currentCommunity ? currentCommunity.id : (joinedCommunities[0] ? joinedCommunities[0].id : ''),
+    title: '', 
+    description: '', 
+    category: 'General', 
+    locality: currentCommunity ? currentCommunity.locality : '', 
+    city: currentCommunity ? currentCommunity.city : '', 
+    public_location: '', 
+    exact_location: '' 
+  });
   const [notice, setNotice] = useState('');
   const change = e => setForm(Object.assign({}, form, { [e.target.name]: e.target.value }));
   async function submit(e) {
     e.preventDefault(); setNotice('');
     try {
-      await apiRequest('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({}, form, { community_id: currentCommunity.id, lat: currentCommunity.lat, lng: currentCommunity.lng })) });
+      const selectedComm = joinedCommunities.find(c => c.id == form.community_id);
+      if (!selectedComm) throw new Error("Please select a valid community.");
+      await apiRequest('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({}, form, { community_id: selectedComm.id, lat: selectedComm.lat, lng: selectedComm.lng })) });
       onSuccess();
     } catch (err) { setNotice(err.message); }
   }
   return h(ModalFrame, { title: form.type === 'ISSUE' ? 'Raise Civic Issue' : 'Suggest Community Improvement', onClose },
     h('form', { onSubmit: submit },
+      h(Field, { label: 'Community', name: 'community_id', type: 'select', value: form.community_id, onChange: change, required: true },
+        joinedCommunities.map(c => h('option', { key: c.id, value: String(c.id) }, c.name))
+      ),
       h(Field, { label: 'Submission type', name: 'type', type: 'select', value: form.type, onChange: change }, h('option', { value: 'ISSUE' }, 'Civic Issue'), h('option', { value: 'PROPOSAL' }, 'Community Improvement')),
       h(Field, { label: 'Title', name: 'title', value: form.title, onChange: change, required: true }),
       h(Field, { label: 'Description', name: 'description', type: 'textarea', value: form.description, onChange: change, required: true }),
@@ -829,38 +912,97 @@ function CommunityHub({ user, currentCommunity, onSwitchCommunity, requireAuth }
 
 function IssuesPage({ user, currentCommunity, requireAuth, onOpenRaise }) {
   const [posts,setPosts]=useState([]), [selected,setSelected]=useState(null), [filter,setFilter]=useState('ALL'), [comment,setComment]=useState(''), [notice,setNotice]=useState('');
-  async function load(){try{const q=`?community_id=${currentCommunity.id}${filter==='ALL'?'':`&type=${filter}`}`;setPosts(await apiRequest(`/api/posts${q}`));}catch(e){setNotice(e.message)}}
-  useEffect(()=>{load();window.addEventListener('refresh-posts',load);return()=>window.removeEventListener('refresh-posts',load)},[currentCommunity.id,filter]);
+  async function load(){try{const q=filter==='ALL'?'':`?type=${filter}`;setPosts(await apiRequest(`/api/posts${q}`));}catch(e){setNotice(e.message)}}
+  useEffect(()=>{
+    load();
+    window.addEventListener('refresh-posts',load);
+    const handleOpen = (e) => openPost(e.detail);
+    window.addEventListener('open-issue', handleOpen);
+    return()=>{
+      window.removeEventListener('refresh-posts',load);
+      window.removeEventListener('open-issue', handleOpen);
+    }
+  },[user && user.id,filter]);
   async function openPost(id){try{setSelected(await apiRequest(`/api/posts/${id}`))}catch(e){setNotice(e.message)}}
   async function support(id){try{await apiRequest(`/api/posts/${id}/support`,{method:'POST'});await load();if(selected)await openPost(id)}catch(e){setNotice(e.message)}}
   async function addComment(e){e.preventDefault();try{await apiRequest(`/api/posts/${selected.id}/comments`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:comment})});setComment('');await openPost(selected.tracking_id)}catch(err){setNotice(err.message)}}
   async function verify(choice){try{await apiRequest(`/api/posts/${selected.tracking_id}/verify`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({verification:choice})});await openPost(selected.tracking_id);await load()}catch(err){setNotice(err.message)}}
   return h(React.Fragment,null,h('section',{className:'greeting-section'},h('h1',{className:'greeting-title'},'Civic Issues & Improvements'),h('p',{className:'greeting-sub'},'Raise an issue, suggest a community improvement, or view and track existing work.')),
     h('div',{className:'filter-chip-bar'},['ALL','ISSUE','PROPOSAL'].map(v=>h('button',{key:v,className:`filter-chip ${filter===v?'active':''}`,onClick:()=>setFilter(v)},v==='ALL'?'View / Track Issues':v==='ISSUE'?'Civic Issues':'Community Improvements')),h('button',{className:'btn-primary-raise',onClick:()=>onOpenRaise('ISSUE')},'Raise Civic Issue'),h('button',{className:'btn-primary-raise',style:{background:'#2563eb'},onClick:()=>onOpenRaise('PROPOSAL')},'Suggest Community Improvement')),
-    h(Notice,{message:notice,error:true}),h('section',{className:'dash-card'},h('div',{className:'post-list'},posts.map(p=>h('article',{className:'post-list-item',key:p.id,onClick:()=>openPost(p.tracking_id)},h('div',{className:'post-item-info'},h('div',{className:'post-item-title-row'},h('h3',{className:'post-item-title'},p.title),h('span',{className:`badge ${p.type.toLowerCase()}`},p.type)),h('p',{className:'post-item-sub'},`${p.tracking_id} • ${p.public_location} • ${p.author_name}`)),h('div',{className:'post-item-right'},h('span',{className:'supporter-count-pill'},`${p.support_count} supports`),h('span',{className:'badge update'},p.status)))))),
-    selected&&h(ModalFrame,{title:`${selected.tracking_id} — ${selected.title}`,onClose:()=>setSelected(null)},h('p',null,selected.description),h('p',{className:'post-item-sub'},`${selected.public_location} • ${selected.status} • ${selected.overdue_label}`),h('button',{className:'btn-auth-register',onClick:()=>requireAuth(()=>support(selected.tracking_id))},selected.type==='ISSUE'?"I'm Affected":'Support Proposal'),user&&selected.author_id===user.id&&selected.status==='Resolved'&&h('div',{className:'comment-input-row'},h('button',{className:'btn-auth-register',onClick:()=>verify('resolved')},'Confirm Resolved'),h('button',{className:'btn-auth-signin',onClick:()=>verify('still_exists')},'Issue Still Exists')),h('div',{className:'comments-container'},(selected.comments||[]).map(c=>h('div',{className:'comment-bubble',key:c.id},h('div',{className:'comment-author-row'},h('span',{className:'comment-author-name'},c.user_name),h('span',{className:'update-time'},c.created_at)),h('p',{className:'comment-body'},c.content))),user&&h('form',{className:'comment-input-row',onSubmit:addComment},h('input',{className:'form-input',value:comment,onChange:e=>setComment(e.target.value),placeholder:'Add a discussion comment'}),h('button',{className:'btn-auth-register',type:'submit'},'Post'))))
+    h(Notice,{message:notice,error:true}),h('section',{className:'dash-card'},h('div',{className:'post-list'},posts.map(p=>h('article',{className:'post-list-item',key:p.id,onClick:()=>openPost(p.tracking_id)},h('div',{className:'post-item-info'},h('div',{className:'post-item-title-row'},h('h3',{className:'post-item-title'},p.title),h('span',{className:`badge ${p.type.toLowerCase()}`},p.type)),h('p',{className:'post-item-sub'},`${p.community_name} • ${p.tracking_id} • ${p.public_location} • ${p.author_name}`)),h('div',{className:'post-item-right'},h('span',{className:'supporter-count-pill'},`${p.support_count} supports`),h('span',{className:'badge update'},p.status)))))),
+    selected&&h(ModalFrame,{title:`${selected.tracking_id} — ${selected.title}`,onClose:()=>setSelected(null)},h('p',null,selected.description),h('p',{className:'post-item-sub'},`${selected.community_name} • ${selected.public_location} • ${selected.status} • ${selected.overdue_label}`),h('button',{className:'btn-auth-register',onClick:()=>requireAuth(()=>support(selected.tracking_id))},selected.type==='ISSUE'?"I'm Affected":'Support Proposal'),user&&selected.author_id===user.id&&selected.status==='Resolved'&&h('div',{className:'comment-input-row'},h('button',{className:'btn-auth-register',onClick:()=>verify('resolved')},'Confirm Resolved'),h('button',{className:'btn-auth-signin',onClick:()=>verify('still_exists')},'Issue Still Exists')),h('div',{className:'comments-container'},(selected.comments||[]).map(c=>h('div',{className:'comment-bubble',key:c.id},h('div',{className:'comment-author-row'},h('span',{className:'comment-author-name'},c.user_name),h('span',{className:'update-time'},c.created_at)),h('p',{className:'comment-body'},c.content))),user&&h('form',{className:'comment-input-row',onSubmit:addComment},h('input',{className:'form-input',value:comment,onChange:e=>setComment(e.target.value),placeholder:'Add a discussion comment'}),h('button',{className:'btn-auth-register',type:'submit'},'Post'))))
   );
 }
 
 function InitiativesPage({ user, currentCommunity, requireAuth, onOpenRaise }) {
   const [items,setItems]=useState([]),[notice,setNotice]=useState('');
-  async function load(){try{setItems(await apiRequest(`/api/initiatives?community_id=${currentCommunity.id}`))}catch(e){setNotice(e.message)}} useEffect(()=>{load()},[currentCommunity.id]);
+  async function load(){try{setItems(await apiRequest('/api/initiatives'))}catch(e){setNotice(e.message)}} useEffect(()=>{load()},[user && user.id]);
   async function join(id){try{await apiRequest(`/api/initiatives/${id}/join`,{method:'POST'});setNotice('You joined this initiative.');await load()}catch(e){setNotice(e.message)}}
-  return h(React.Fragment,null,h('section',{className:'greeting-section'},h('h1',{className:'greeting-title'},'Civic Initiatives'),h('p',{className:'greeting-sub'},'Approved and scheduled community proposals open for volunteering.')),h(Notice,{message:notice,error:/already|not|reached/i.test(notice)}),h('div',{className:'initiatives-row-grid'},items.map(i=>h('article',{className:'initiative-card',key:i.id},i.image_url&&h('img',{className:'initiative-img',src:i.image_url,alt:''}),h('div',{className:'initiative-card-body'},h('div',null,h('h2',{className:'initiative-title'},i.title),h('p',{className:'initiative-loc'},i.location),h('p',{className:'initiative-time'},i.date_time),h('p',{className:'post-item-sub'},`${i.volunteers_joined} joined • ${i.volunteers_needed} needed`)),h('button',{className:'btn-join-initiative',onClick:()=>requireAuth(()=>join(i.id))},'Volunteer')))),h('button',{className:'propose-cta-card',onClick:()=>onOpenRaise('PROPOSAL')},h('div',{className:'propose-plus-icon'},h(Icon,{name:'plus'})),h('div',{className:'propose-cta-title'},'Suggest Community Improvement'),h('div',{className:'propose-cta-sub'},'Proposals follow review and permission before appearing here.'))));
+  return h(React.Fragment,null,h('section',{className:'greeting-section'},h('h1',{className:'greeting-title'},'Civic Initiatives'),h('p',{className:'greeting-sub'},'Approved and scheduled community proposals open for volunteering.')),h(Notice,{message:notice,error:/already|not|reached/i.test(notice)}),h('div',{className:'initiatives-row-grid'},items.map(i=>h('article',{className:'initiative-card',key:i.id},i.image_url&&h('img',{className:'initiative-img',src:i.image_url,alt:''}),h('div',{className:'initiative-card-body'},h('div',null,h('h2',{className:'initiative-title'},i.title),h('p',{className:'initiative-loc'},`${i.community_name} • ${i.location}`),h('p',{className:'initiative-time'},i.date_time),h('p',{className:'post-item-sub'},`${i.volunteers_joined} joined • ${i.volunteers_needed} needed`)),h('button',{className:'btn-join-initiative',onClick:()=>requireAuth(()=>join(i.id))},'Volunteer')))),h('button',{className:'propose-cta-card',onClick:()=>onOpenRaise('PROPOSAL')},h('div',{className:'propose-plus-icon'},h(Icon,{name:'plus'})),h('div',{className:'propose-cta-title'},'Suggest Community Improvement'),h('div',{className:'propose-cta-sub'},'Proposals follow review and permission before appearing here.'))));
 }
 
 function ActivityMapPage() {
   const [query,setQuery]=useState(''),[items,setItems]=useState([]),[notice,setNotice]=useState(''); const el=useRef(null),map=useRef(null);
-  async function search(e){if(e)e.preventDefault();try{setItems(await apiRequest(`/api/map-items?query=${encodeURIComponent(query)}`));setNotice('')}catch(err){setNotice(err.message)}} useEffect(()=>{search()},[]);
-  useEffect(()=>{if(!window.L||!el.current)return;if(map.current)map.current.remove();const center=items[0]?[items[0].lat,items[0].lng]:[28.5355,77.3910];map.current=window.L.map(el.current).setView(center,items.length?12:10);window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'&copy; OpenStreetMap contributors'}).addTo(map.current);items.forEach(i=>window.L.marker([i.lat,i.lng]).addTo(map.current).bindPopup(`<strong>${String(i.title).replace(/[<>&]/g,'')}</strong><br>${String(i.location||'').replace(/[<>&]/g,'')}`));return()=>{if(map.current){map.current.remove();map.current=null}}},[items]);
+  async function search(e){if(e)e.preventDefault();try{setItems(await apiRequest(`/api/map-items?query=${encodeURIComponent(query)}`));setNotice('')}catch(err){setNotice(err.message)}} 
+  useEffect(()=>{
+    search();
+    const refreshHandler = () => search();
+    window.addEventListener('refresh-all-data', refreshHandler);
+    window.addEventListener('refresh-map', refreshHandler);
+    return () => {
+      window.removeEventListener('refresh-all-data', refreshHandler);
+      window.removeEventListener('refresh-map', refreshHandler);
+    };
+  },[query]);
+  useEffect(()=>{if(!window.L||!el.current)return;if(map.current)map.current.remove();const center=items[0]?[items[0].lat,items[0].lng]:[28.5355,77.3910];map.current=window.L.map(el.current).setView(center,items.length?12:10);window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'&copy; OpenStreetMap contributors'}).addTo(map.current);items.forEach(i=>window.L.marker([i.lat,i.lng]).addTo(map.current).bindPopup(window.generatePopupHtml(i)));return()=>{if(map.current){map.current.remove();map.current=null}}},[items]);
   return h(React.Fragment,null,h('section',{className:'greeting-section'},h('h1',{className:'greeting-title'},'Civic Activity Map'),h('p',{className:'greeting-sub'},'Search an area, locality, or city manually. CivicConnect never requests GPS access.')),h('form',{className:'map-search-toolbar',onSubmit:search},h('div',{className:'map-search-input-wrap'},h('input',{className:'map-search-input',value:query,onChange:e=>setQuery(e.target.value),placeholder:'Search locality, city, community, issue or initiative'})),h('button',{className:'btn-search-area',type:'submit'},'Search Area')),h(Notice,{message:notice,error:true}),h('div',{className:'leaflet-map-wrapper'},h('div',{className:'leaflet-map-canvas',ref:el,'aria-label':'Leaflet map of approved public civic data'})),h('p',{className:'post-item-sub'},`${items.length} privacy-safe public map items. Only approved communities and scheduled initiatives are shown; issue locations are approximate public landmarks.`));
 }
 
 function MyParticipationPage({ user }) { const [data,setData]=useState(null),[notice,setNotice]=useState('');useEffect(()=>{apiRequest('/api/user/impact').then(setData).catch(e=>setNotice(e.message))},[user&&user.id]);return h(React.Fragment,null,h('section',{className:'greeting-section'},h('h1',{className:'greeting-title'},'My Participation'),h('p',{className:'greeting-sub'},'Your activity, calculated from SQLite records.')),h(Notice,{message:notice,error:true}),data&&h('div',{className:'kpi-grid'},[['volunteer',data.volunteering_hours,'Hours'],['initiatives',data.initiatives_joined,'Initiatives Joined'],['issues',data.issues_supported,'Issues Supported'],['plus',data.posts_created,'Posts Created']].map(x=>h('div',{className:'kpi-card',key:x[2]},h('div',{className:'kpi-icon-circle green'},h(Icon,{name:x[0]})),h('div',null,h('div',{className:'kpi-num'},x[1]),h('div',{className:'kpi-label'},x[2]))))),data&&h('section',{className:'dash-card'},h('h2',{className:'dash-card-title'},data.impact_level),data.volunteered_initiatives.map(i=>h('div',{className:'event-item',key:i.initiative_id},h('div',{className:'event-info'},h('p',{className:'event-title'},i.title),h('p',{className:'event-time'},`${i.hours_logged} hours • ${i.location}`)))))); }
 
-function RepresentativePortal({ user }) { const [posts,setPosts]=useState([]),[notice,setNotice]=useState('');async function load(){try{setPosts(await apiRequest(`/api/posts?community_id=${user.community_id}`))}catch(e){setNotice(e.message)}}useEffect(()=>{if(user&&user.role==='Representative')load()},[user&&user.id]);async function update(id,status){try{await apiRequest(`/api/posts/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});await load()}catch(e){setNotice(e.message)}}async function schedule(id){const dateTime=window.prompt('Enter the initiative schedule (date and time):');if(!dateTime)return;try{await apiRequest(`/api/posts/${id}/schedule-initiative`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({date_time:dateTime,volunteers_needed:20})});await load()}catch(e){setNotice(e.message)}}if(!user||user.role!=='Representative')return h('div',{className:'empty-state-card'},h('h1',{className:'empty-state-title'},'Representative access required'));return h(React.Fragment,null,h('h1',{className:'greeting-title'},'Representative Review'),h(Notice,{message:notice,error:true}),h('section',{className:'dash-card'},posts.filter(p=>p.type!=='UPDATE').map(p=>h('div',{className:'post-list-item',key:p.id},h('div',{className:'post-item-info'},h('p',{className:'post-item-title'},p.title),h('p',{className:'post-item-sub'},`${p.type} • ${p.status} • Permission: ${p.permission_status}`)),p.type==='ISSUE'&&p.status==='Needs Review'?h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,'Forwarded to Authority')},'Forward to Authority'):p.type==='PROPOSAL'&&['Under Review','Community Review'].includes(p.status)?h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,'Permission Requested')},'Request Permission'):p.type==='PROPOSAL'&&p.status==='Approved'&&p.permission_status==='Approved'?h('button',{className:'btn-auth-register',onClick:()=>schedule(p.tracking_id)},'Schedule Initiative'):null)))); }
+function RepresentativePortal({ user }) {
+  const [posts,setPosts]=useState([]),[notice,setNotice]=useState('');
+  const [scheduleTarget,setScheduleTarget]=useState(null);
+  const [scheduleForm,setScheduleForm]=useState({date_time:'',volunteers_needed:'20'});
+  async function load(){try{setPosts(await apiRequest(`/api/posts?community_id=${user.community_id}`))}catch(e){setNotice(e.message)}}
+  useEffect(()=>{if(user&&user.role==='Representative')load()},[user&&user.id]);
+  async function update(id,status){try{await apiRequest(`/api/posts/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});await load()}catch(e){setNotice(e.message)}}
+  async function schedule(e){
+    e.preventDefault();
+    try{
+      await apiRequest(`/api/posts/${scheduleTarget}/schedule-initiative`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({date_time:scheduleForm.date_time,volunteers_needed:Number(scheduleForm.volunteers_needed)})});
+      setScheduleTarget(null);setScheduleForm({date_time:'',volunteers_needed:'20'});await load();
+    }catch(e){setNotice(e.message)}
+  }
+  if(!user||user.role!=='Representative')return h('div',{className:'empty-state-card'},h('h1',{className:'empty-state-title'},'Representative access required'));
+  return h(React.Fragment,null,
+    h('h1',{className:'greeting-title'},'Representative Review'),h(Notice,{message:notice,error:true}),
+    h('section',{className:'dash-card'},posts.filter(p=>p.type!=='UPDATE').map(p=>h('div',{className:'post-list-item',key:p.id},h('div',{className:'post-item-info'},h('p',{className:'post-item-title'},p.title),h('p',{className:'post-item-sub'},`${p.type} • ${p.status} • Permission: ${p.permission_status}`)),p.type==='ISSUE'&&p.status==='Needs Review'?h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,'Forwarded to Authority')},'Forward to Authority'):p.type==='PROPOSAL'&&['Under Review','Community Review'].includes(p.status)&&p.permission_status!=='Approved'&&p.permission_status!=='Rejected'?h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,'Permission Requested')},'Request Permission'):p.type==='PROPOSAL'&&p.status==='Approved'&&p.permission_status==='Approved'?h('button',{className:'btn-auth-register',onClick:()=>setScheduleTarget(p.tracking_id)},'Schedule Initiative'):null))),
+    scheduleTarget&&h(ModalFrame,{title:'Schedule Approved Initiative',onClose:()=>setScheduleTarget(null)},h('form',{onSubmit:schedule},h(Field,{label:'Date and time',name:'date_time',value:scheduleForm.date_time,onChange:e=>setScheduleForm(Object.assign({},scheduleForm,{date_time:e.target.value})),required:true,placeholder:'Example: Sat, 12 Sep • 8:00 AM'}),h(Field,{label:'Volunteers needed',name:'volunteers_needed',type:'number',value:scheduleForm.volunteers_needed,onChange:e=>setScheduleForm(Object.assign({},scheduleForm,{volunteers_needed:e.target.value})),required:true}),h('button',{className:'btn-primary-raise',type:'submit'},'Schedule Initiative')))
+  );
+}
 
-function AuthorityPortal({ user }) { const [communities,setCommunities]=useState([]),[posts,setPosts]=useState([]),[notice,setNotice]=useState('');async function load(){try{const [c,p]=await Promise.all([apiRequest('/api/communities'),apiRequest('/api/posts')]);setCommunities(c);setPosts(p)}catch(e){setNotice(e.message)}}useEffect(()=>{if(user&&user.role==='Authority')load()},[user&&user.id]);async function decideCommunity(id,decision){try{await apiRequest(`/api/communities/${id}/${decision}`,{method:'POST'});await load()}catch(e){setNotice(e.message)}}async function update(id,status){try{await apiRequest(`/api/posts/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});await load()}catch(e){setNotice(e.message)}}const nextIssueStatus={"Forwarded to Authority":'Assigned',Assigned:'In Progress','In Progress':'Resolved'};if(!user||user.role!=='Authority')return h('div',{className:'empty-state-card'},h('h1',{className:'empty-state-title'},'Authority access required'));return h(React.Fragment,null,h('h1',{className:'greeting-title'},'Authority Triage'),h(Notice,{message:notice,error:true}),h('section',{className:'dash-card'},h('h2',{className:'dash-card-title'},'Pending Community Requests'),communities.filter(c=>c.status==='Pending').map(c=>h('div',{className:'post-list-item',key:c.id},h('div',null,h('p',{className:'post-item-title'},c.name),h('p',{className:'post-item-sub'},`${c.locality}, ${c.city} • ${c.reason}`)),h('div',{className:'post-item-right'},h('button',{className:'btn-auth-register',onClick:()=>decideCommunity(c.id,'approve')},'Approve'),h('button',{className:'btn-auth-signin',onClick:()=>decideCommunity(c.id,'reject')},'Reject')))),!communities.some(c=>c.status==='Pending')&&h('p',{className:'post-item-sub'},'No pending requests.')),h('section',{className:'dash-card',style:{marginTop:'24px'}},h('h2',{className:'dash-card-title'},'Civic Review Queue'),posts.filter(p=>nextIssueStatus[p.status]||p.permission_status==='Requested').map(p=>h('div',{className:'post-list-item',key:p.id},h('div',null,h('p',{className:'post-item-title'},p.title),h('p',{className:'post-item-sub'},`${p.type} • ${p.status}`)),p.type==='ISSUE'?h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,nextIssueStatus[p.status])},nextIssueStatus[p.status]):h('div',{className:'post-item-right'},h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,'Approved')},'Approve Permission'),h('button',{className:'btn-auth-signin',onClick:()=>update(p.tracking_id,'Rejected')},'Reject')))))); }
+function AuthorityPortal({ user }) {
+  const [communities,setCommunities]=useState([]),[posts,setPosts]=useState([]),[notice,setNotice]=useState('');
+  const [proofTarget,setProofTarget]=useState(null),[proof,setProof]=useState('');
+  async function load(){try{const [c,p]=await Promise.all([apiRequest('/api/communities'),apiRequest('/api/posts')]);setCommunities(c);setPosts(p)}catch(e){setNotice(e.message)}}
+  useEffect(()=>{if(user&&user.role==='Authority')load()},[user&&user.id]);
+  async function decideCommunity(id,decision){try{await apiRequest(`/api/communities/${id}/${decision}`,{method:'POST'});await load()}catch(e){setNotice(e.message)}}
+  async function update(id,status,afterImage=''){
+    const payload={status};
+    if(status==='Resolved'&&!afterImage){setProofTarget(id);return;}
+    if(afterImage)payload.after_image=afterImage;
+    try{await apiRequest(`/api/posts/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});setProofTarget(null);setProof('');await load()}catch(e){setNotice(e.message)}
+  }
+  const nextIssueStatus={"Forwarded to Authority":'Assigned',Reopened:'Assigned',Assigned:'In Progress','In Progress':'Resolved'};
+  if(!user||user.role!=='Authority')return h('div',{className:'empty-state-card'},h('h1',{className:'empty-state-title'},'Authority access required'));
+  return h(React.Fragment,null,
+    h('h1',{className:'greeting-title'},'Authority Triage'),h(Notice,{message:notice,error:true}),
+    h('section',{className:'dash-card'},h('h2',{className:'dash-card-title'},'Pending Community Requests'),communities.filter(c=>c.status==='Pending').map(c=>h('div',{className:'post-list-item',key:c.id},h('div',null,h('p',{className:'post-item-title'},c.name),h('p',{className:'post-item-sub'},`${c.locality}, ${c.city} • ${c.reason}`)),h('div',{className:'post-item-right'},h('button',{className:'btn-auth-register',onClick:()=>decideCommunity(c.id,'approve')},'Approve'),h('button',{className:'btn-auth-signin',onClick:()=>decideCommunity(c.id,'reject')},'Reject')))),!communities.some(c=>c.status==='Pending')&&h('p',{className:'post-item-sub'},'No pending requests.')),
+    h('section',{className:'dash-card',style:{marginTop:'24px'}},h('h2',{className:'dash-card-title'},'Civic Review Queue'),posts.filter(p=>nextIssueStatus[p.status]||p.permission_status==='Requested').map(p=>h('div',{className:'post-list-item',key:p.id},h('div',null,h('p',{className:'post-item-title'},p.title),h('p',{className:'post-item-sub'},`${p.type} • ${p.status}`)),p.type==='ISSUE'?h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,nextIssueStatus[p.status])},nextIssueStatus[p.status]):h('div',{className:'post-item-right'},h('button',{className:'btn-auth-register',onClick:()=>update(p.tracking_id,'Approved')},'Approve Permission'),h('button',{className:'btn-auth-signin',onClick:()=>update(p.tracking_id,'Rejected')},'Reject'))))),
+    proofTarget&&h(ModalFrame,{title:'Add Resolution Proof',onClose:()=>{setProofTarget(null);setProof('')}},h('form',{onSubmit:e=>{e.preventDefault();update(proofTarget,'Resolved',proof)}},h(Field,{label:'Evidence URL or reference',name:'proof',value:proof,onChange:e=>setProof(e.target.value),required:true,placeholder:'Public evidence URL or work-order reference'}),h('button',{className:'btn-primary-raise',type:'submit'},'Mark Resolved')))
+  );
+}
 
 function SecondaryServices() {
   const [notice,setNotice]=useState('');
