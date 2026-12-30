@@ -46,13 +46,20 @@ window.showToast = (msg, error = false) => {
   setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300); }, 3000);
 };
 
+window.csrfToken = '';
+window.csrfHeaders = (extra = {}) => {
+  const headers = Object.assign({}, extra);
+  if (window.csrfToken) headers['X-CSRF-Token'] = window.csrfToken;
+  return headers;
+};
+
 window.joinInitiativeFromMap = async (id) => {
   if (!window.currentUser) {
     window.showToast("Please sign in to join initiatives.", true);
     return;
   }
   try {
-    const res = await fetch(`/api/initiatives/${id}/join`, { method: 'POST' });
+    const res = await fetch(`/api/initiatives/${id}/join`, { method: 'POST', headers: window.csrfHeaders() });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to join');
     window.showToast("You successfully joined the initiative!");
@@ -164,6 +171,7 @@ function useUser() {
     try {
       const res = await fetch('/api/auth/me');
       const data = await res.json();
+      if (data.csrf_token) window.csrfToken = data.csrf_token;
       setUser(data.user);
       window.currentUser = data.user;
     } catch (e) {
@@ -176,7 +184,7 @@ function useUser() {
 
   async function logout() {
     try {
-      await fetch('/api/auth/logout', { method: 'POST' });
+      await fetch('/api/auth/logout', { method: 'POST', headers: window.csrfHeaders() });
       setUser(null);
       window.currentUser = null;
       window.dispatchEvent(new Event('refresh-all-data'));
@@ -205,7 +213,7 @@ function App() {
   const [showHelpModal, setShowHelpModal] = useState(false);
 
   const [communities, setCommunities] = useState([]);
-  const [currentCommunity, setCurrentCommunity] = useState({ id: 1, name: 'Green Park Society', locality: 'Sector 12', city: 'Noida' });
+  const [currentCommunity, setCurrentCommunity] = useState(null);
 
   const loadCommunities = async () => {
     try {
@@ -213,9 +221,12 @@ function App() {
       const data = await res.json();
       if (data && data.length) {
         setCommunities(data);
-        const activeId = user ? user.community_id : 1;
-        const found = data.find(c => c.id === activeId) || data[0];
-        setCurrentCommunity(found);
+        const activeId = user ? user.community_id : null;
+        const found = activeId ? data.find(c => c.id === activeId) : null;
+        setCurrentCommunity(found || null);
+      } else {
+        setCommunities([]);
+        setCurrentCommunity(null);
       }
     } catch(e) {}
   };
@@ -247,7 +258,7 @@ function App() {
     try {
       await fetch('/api/communities/switch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: window.csrfHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ community_id: cid })
       });
       await refresh();
@@ -438,8 +449,8 @@ function App() {
         },
           h('div', { className: 'community-pin-icon' }, h(Icon, { name: 'pin', size: 14 })),
           h('div', { className: 'community-info', style: { display: 'flex', flexDirection: 'column' } },
-            h('span', { className: 'community-name-label' }, currentCommunity.name),
-            h('span', { className: 'community-sub-label' }, [currentCommunity.locality, currentCommunity.city].filter(Boolean).join(', '))
+            h('span', { className: 'community-name-label' }, currentCommunity ? currentCommunity.name : 'Public Discovery'),
+            h('span', { className: 'community-sub-label' }, currentCommunity ? [currentCommunity.locality, currentCommunity.city].filter(Boolean).join(', ') : 'Click to join or create a community')
           )
         )
       ),
@@ -595,16 +606,25 @@ function Dashboard({ user, currentCommunity, requireAuth, onOpenRaise }) {
   }, [user && user.id]);
 
   const kpis = [
-    ['issues', 'green', stats.active_issues, 'Active Issues', 'From SQLite'],
+    ['issues', 'green', stats.active_issues, 'Active Issues', 'Open civic reports'],
     ['initiatives', 'blue', stats.active_initiatives, 'Active Initiatives', 'Scheduled or ongoing'],
     ['permission', 'amber', stats.pending_permissions, 'Permissions', 'Awaiting review'],
     ['volunteer', 'darkgreen', stats.volunteering_hours, 'Volunteering Hours', 'Recorded participation']
   ];
 
+  const hasNoCommunity = user && (!user.communities || user.communities.length === 0);
+
   return h(React.Fragment, null,
     h('section', { className: 'greeting-section' },
-      h('h1', { className: 'greeting-title' }, user ? `Hello, ${user.name.split(' ')[0]}! 👋` : 'Welcome to CivicConnect'),
+      h('h1', { className: 'greeting-title' }, user ? `Hello, ${user.name.split(' ')[0]}!` : 'Welcome to CivicConnect'),
       h('p', { className: 'greeting-sub' }, "Let's build a cleaner, greener and better community together.")
+    ),
+    hasNoCommunity && h('section', { className: 'dash-card', style: { marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', flexWrap: 'wrap' } },
+      h('div', null,
+        h('h2', { className: 'dash-card-title', style: { marginBottom: '4px' } }, 'Explore & Join a Community Anytime'),
+        h('p', { className: 'post-item-sub', style: { margin: 0 } }, 'You can browse public civic activity freely. Join an existing community or request a new one when you are ready to post issues, vote, or join discussions.')
+      ),
+      h('button', { type: 'button', className: 'btn-auth-register', onClick: () => go('community') }, 'Browse Communities')
     ),
     h('div', { className: 'kpi-grid' },
       kpis.map(([iconName, color, value, label, sub]) => h('div', { className: 'kpi-card', key: label },
@@ -676,13 +696,13 @@ function Dashboard({ user, currentCommunity, requireAuth, onOpenRaise }) {
             h('h2', { className: 'dash-card-title' }, 'Upcoming Initiatives'),
             h('button', { className: 'dash-card-link', onClick: () => go('initiatives') }, 'View All')
           ),
-          initiatives.map(init => h('div', { className: 'event-item', key: init.id },
+          initiatives.length ? initiatives.map(init => h('div', { className: 'event-item', key: init.id },
             h('div', { className: 'event-date-box' }, 'CIVIC'),
             h('div', { className: 'event-info' },
               h('p', { className: 'event-title' }, init.title),
               h('p', { className: 'event-time' }, `${init.community_name} • ${init.date_time}`)
             )
-          ))
+          )) : h('p', { className: 'post-item-sub' }, 'No upcoming initiatives scheduled yet.')
         )
       )
     ),
@@ -757,9 +777,15 @@ function DashboardMap({ communityId }) {
 }
 
 async function apiRequest(url, options = {}) {
-  const response = await fetch(url, options);
+  const opts = Object.assign({}, options);
+  const method = (opts.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    opts.headers = window.csrfHeaders(opts.headers || {});
+  }
+  const response = await fetch(url, opts);
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  if (data && data.csrf_token) window.csrfToken = data.csrf_token;
   return data;
 }
 
@@ -796,10 +822,8 @@ function Notice({ message, error }) {
 
 function AuthModal({ defaultRegister, onClose, onAuthSuccess }) {
   const [registering, setRegistering] = useState(defaultRegister);
-  const [form, setForm] = useState({ name: '', email: '', password: '', community_id: '1' });
-  const [communities, setCommunities] = useState([]);
+  const [form, setForm] = useState({ name: '', email: '', password: '' });
   const [notice, setNotice] = useState('');
-  useEffect(() => { apiRequest('/api/communities').then(rows => { setCommunities(rows.filter(c => c.status === 'Approved')); if (rows[0]) setForm(f => Object.assign({}, f, { community_id: String(rows[0].id) })); }).catch(e => setNotice(e.message)); }, []);
   const change = e => setForm(Object.assign({}, form, { [e.target.name]: e.target.value }));
   async function submit(e) {
     e.preventDefault(); setNotice('');
@@ -814,11 +838,8 @@ function AuthModal({ defaultRegister, onClose, onAuthSuccess }) {
     h('form', { onSubmit: submit },
       registering && h(Field, { label: 'Full name', name: 'name', value: form.name, onChange: change, required: true }),
       h(Field, { label: 'Email', name: 'email', type: 'email', value: form.email, onChange: change, required: true }),
-      h(Field, { label: 'Password', name: 'password', type: 'password', value: form.password, onChange: change, required: true }),
-      registering && h(Field, { label: 'Community', name: 'community_id', type: 'select', value: form.community_id, onChange: change, required: true },
-        communities.map(c => h('option', { key: c.id, value: String(c.id) }, `${c.name} — ${c.locality}, ${c.city}`))
-      ),
-      registering && h('p', { className: 'post-item-sub' }, 'New accounts are Resident accounts. Representative and Authority roles are assigned administratively.'),
+      h(Field, { label: 'Password', name: 'password', type: 'password', value: form.password, onChange: change, required: true, placeholder: registering ? 'At least 8 characters' : '' }),
+      registering && h('p', { className: 'post-item-sub' }, 'You can explore CivicConnect right away and join or create a community anytime.'),
       h(Notice, { message: notice, error: true }),
       h('button', { className: 'btn-primary-raise', type: 'submit' }, registering ? 'Register' : 'Sign In'),
       h('button', { className: 'dash-card-link', type: 'button', style: { marginTop: '14px', display: 'block' }, onClick: () => { setRegistering(!registering); setNotice(''); } }, registering ? 'Already have an account? Sign in' : 'Need an account? Register')
@@ -841,6 +862,12 @@ function RaiseModal({ user, communities, currentCommunity, initialType, onClose,
   });
   const [notice, setNotice] = useState('');
   const change = e => setForm(Object.assign({}, form, { [e.target.name]: e.target.value }));
+  if (joinedCommunities.length === 0) {
+    return h(ModalFrame, { title: 'Community Membership Needed', onClose },
+      h('p', { style: { marginBottom: '12px' } }, 'Raising a civic issue or improvement proposal requires joining an approved community so your submission reaches its local representatives and authorities.'),
+      h('button', { type: 'button', className: 'btn-primary-raise', onClick: () => { onClose(); go('community'); } }, 'Explore & Join a Community')
+    );
+  }
   async function submit(e) {
     e.preventDefault(); setNotice('');
     try {
@@ -880,40 +907,53 @@ function CommunityHub({ user, currentCommunity, onSwitchCommunity, requireAuth }
   const [requestForm, setRequestForm] = useState({ name: '', locality: '', city: '', description: '', reason: '' });
   const [notice, setNotice] = useState('');
   const joined = new Set((user && user.communities) || []);
+  const activeCommId = currentCommunity ? currentCommunity.id : null;
   async function load() {
     try {
-      const [cs, ds] = await Promise.all([apiRequest('/api/communities'), apiRequest(`/api/communities/${currentCommunity.id}/discussions`)]);
-      setCommunities(cs); setDiscussions(ds);
+      const cs = await apiRequest('/api/communities');
+      setCommunities(cs);
+      const discComm = currentCommunity || cs.find(c => c.status === 'Approved');
+      if (discComm) {
+        setDiscussions(await apiRequest(`/api/communities/${discComm.id}/discussions`));
+      } else {
+        setDiscussions([]);
+      }
     } catch (e) { setNotice(e.message); }
   }
-  useEffect(() => { load(); }, [currentCommunity.id, user && user.id]);
+  useEffect(() => { load(); }, [activeCommId, user && user.id]);
   async function join(id) { try { await apiRequest('/api/communities/join', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({community_id:id}) }); setNotice('Community joined. Your other memberships were preserved.'); window.dispatchEvent(new Event('refresh-all-data')); await load(); } catch(e) { setNotice(e.message); } }
-  async function createDiscussion(e) { e.preventDefault(); try { await apiRequest(`/api/communities/${currentCommunity.id}/discussions`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({topic,content}) }); setTopic(''); setContent(''); await load(); } catch(err) { setNotice(err.message); } }
+  async function leave(id) { try { await apiRequest(`/api/communities/${id}/leave`, { method: 'DELETE' }); setNotice('Left community.'); window.dispatchEvent(new Event('refresh-all-data')); await load(); } catch(e) { setNotice(e.message); } }
+  async function createDiscussion(e) { e.preventDefault(); if (!activeCommId) return; try { await apiRequest(`/api/communities/${activeCommId}/discussions`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({topic,content}) }); setTopic(''); setContent(''); await load(); } catch(err) { setNotice(err.message); } }
   async function reply(id) { try { await apiRequest(`/api/discussions/${id}/replies`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({content:replyDrafts[id] || ''}) }); setReplyDrafts(Object.assign({}, replyDrafts, {[id]:''})); await load(); } catch(err) { setNotice(err.message); } }
-  async function submitCommunity(e) { e.preventDefault(); try { const result = await apiRequest('/api/communities', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({}, requestForm,{lat:currentCommunity.lat,lng:currentCommunity.lng}))}); setNotice(`${result.message} Status: ${result.status}.`); setShowCreate(false); window.dispatchEvent(new Event('refresh-all-data')); await load(); } catch(err) { setNotice(err.message); } }
+  async function submitCommunity(e) { e.preventDefault(); try { const result = await apiRequest('/api/communities', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({}, requestForm,{lat:currentCommunity ? currentCommunity.lat : 28.5355,lng:currentCommunity ? currentCommunity.lng : 77.3910}))}); setNotice(`${result.message} Status: ${result.status}.`); setShowCreate(false); window.dispatchEvent(new Event('refresh-all-data')); await load(); } catch(err) { setNotice(err.message); } }
   const communityCard = (c, canJoin) => h('article',{className:'dash-card',key:c.id},
     h('h3',{className:'initiative-title'},c.name), h('p',{className:'initiative-loc'},`${c.locality}, ${c.city}`), h('span',{className:`badge ${c.status === 'Approved' ? 'proposal' : 'update'}`},c.status), h('p',{className:'post-item-sub'},`${c.member_count} joined members`),
-    joined.has(c.id) && c.status === 'Approved' ? h('button',{className:'btn-join-initiative',disabled:c.id===currentCommunity.id,onClick:()=>onSwitchCommunity(c.id)},c.id===currentCommunity.id?'Current Community':'Switch Community') : canJoin ? h('button',{className:'btn-join-initiative',onClick:()=>requireAuth(()=>join(c.id))},'Join Community') : null
+    joined.has(c.id) && c.status === 'Approved' ? h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+      h('button',{className:'btn-join-initiative',disabled:c.id===activeCommId,onClick:()=>onSwitchCommunity(c.id)},c.id===activeCommId?'Current Community':'Switch Community'),
+      h('button',{className:'btn-auth-signin',onClick:()=>leave(c.id)},'Leave')
+    ) : canJoin ? h('button',{className:'btn-join-initiative',onClick:()=>requireAuth(()=>join(c.id))},'Join Community') : null
   );
   return h(React.Fragment, null,
-    h('section', { className:'greeting-section' }, h('h1',{className:'greeting-title'},'Community Hub'), h('p',{className:'greeting-sub'},'Join multiple approved communities, choose your active community, and use structured topic discussions.')),
+    h('section', { className:'greeting-section' }, h('h1',{className:'greeting-title'},'Community Hub'), h('p',{className:'greeting-sub'},'Join approved communities, choose your active community, or request a new community.')),
     h(Notice,{message:notice,error:/error|not|only|before|required/i.test(notice)}),
     h('section',{className:'dash-card'}, h('div',{className:'dash-card-header'},h('h2',{className:'dash-card-title'},'My Communities'), user && user.role === 'Resident' && h('button',{className:'dash-card-link',onClick:()=>setShowCreate(true)},'Create Community')),
       h('div',{className:'area-results-grid'}, communities.filter(c => joined.has(c.id)).map(c => communityCard(c, false))),
-      user && !communities.some(c => joined.has(c.id)) && h('p',{className:'post-item-sub'},'No joined communities.'),
+      user && !communities.some(c => joined.has(c.id)) && h('p',{className:'post-item-sub'},'You have not joined any communities yet.'),
       !user && h('p',{className:'post-item-sub'},'Sign in to see your joined communities.')
     ),
     h('section',{className:'dash-card',style:{marginTop:'24px'}}, h('div',{className:'dash-card-header'},h('h2',{className:'dash-card-title'},'Discover Approved Communities')),
-      h('div',{className:'area-results-grid'}, communities.filter(c => c.status === 'Approved' && !joined.has(c.id)).map(c => communityCard(c, true)))
+      communities.some(c => c.status === 'Approved' && !joined.has(c.id))
+        ? h('div',{className:'area-results-grid'}, communities.filter(c => c.status === 'Approved' && !joined.has(c.id)).map(c => communityCard(c, true)))
+        : h('p',{className:'post-item-sub'},'No other approved communities available right now.')
     ),
-    h('section',{className:'dash-card',style:{marginTop:'24px'}}, h('div',{className:'dash-card-header'},h('h2',{className:'dash-card-title'},`Discussions — ${currentCommunity.name}`)),
-      user && joined.has(currentCommunity.id) && h('form',{onSubmit:createDiscussion}, h(Field,{label:'Topic',name:'topic',value:topic,onChange:e=>setTopic(e.target.value),required:true}), h(Field,{label:'Discussion detail',name:'content',type:'textarea',value:content,onChange:e=>setContent(e.target.value),required:true}), h('button',{className:'btn-primary-raise',type:'submit'},'Start Topic')),
-      h('div',{className:'comments-container'}, discussions.map(d => h('article',{className:'comment-bubble',key:d.id},
+    h('section',{className:'dash-card',style:{marginTop:'24px'}}, h('div',{className:'dash-card-header'},h('h2',{className:'dash-card-title'},`Discussions${currentCommunity ? ' — ' + currentCommunity.name : ''}`)),
+      user && activeCommId && joined.has(activeCommId) && h('form',{onSubmit:createDiscussion}, h(Field,{label:'Topic',name:'topic',value:topic,onChange:e=>setTopic(e.target.value),required:true}), h(Field,{label:'Discussion detail',name:'content',type:'textarea',value:content,onChange:e=>setContent(e.target.value),required:true}), h('button',{className:'btn-primary-raise',type:'submit'},'Start Topic')),
+      discussions.length ? h('div',{className:'comments-container'}, discussions.map(d => h('article',{className:'comment-bubble',key:d.id},
         h('div',{className:'comment-author-row'},h('span',{className:'comment-author-name'},d.user_name),h('span',{className:'badge proposal'},d.user_role || 'Resident'),h('span',{className:'update-time'},d.created_at)),
         h('h3',{className:'initiative-title'},d.topic),h('p',{className:'comment-body'},d.content),h('p',{className:'post-item-sub'},`${d.upvotes} supports • ${d.reply_count} replies`),
         (d.replies||[]).map(r=>h('div',{className:'comment-bubble',key:r.id,style:{marginLeft:'20px'}},h('div',{className:'comment-author-row'},h('span',{className:'comment-author-name'},r.user_name),h('span',{className:'update-time'},r.created_at)),h('p',{className:'comment-body'},r.content))),
-        user && joined.has(currentCommunity.id) && h('div',{className:'comment-input-row'},h('input',{className:'form-input',placeholder:'Write a structured reply',value:replyDrafts[d.id]||'',onChange:e=>setReplyDrafts(Object.assign({},replyDrafts,{[d.id]:e.target.value}))}),h('button',{className:'btn-auth-register',onClick:()=>reply(d.id)},'Reply'))
-      )))
+        user && activeCommId && joined.has(activeCommId) && h('div',{className:'comment-input-row'},h('input',{className:'form-input',placeholder:'Write a structured reply',value:replyDrafts[d.id]||'',onChange:e=>setReplyDrafts(Object.assign({},replyDrafts,{[d.id]:e.target.value}))}),h('button',{className:'btn-auth-register',onClick:()=>reply(d.id)},'Reply'))
+      ))) : h('p',{className:'post-item-sub'},'No community discussions yet.')
     ),
     showCreate && h(ModalFrame,{title:'Request a New Community',onClose:()=>setShowCreate(false)},h('form',{onSubmit:submitCommunity},['name','locality','city','description','reason'].map(key=>h(Field,{key,label:key[0].toUpperCase()+key.slice(1),name:key,type:key==='description'||key==='reason'?'textarea':'text',value:requestForm[key],required:['name','locality','city'].includes(key),onChange:e=>setRequestForm(Object.assign({},requestForm,{[key]:e.target.value}))})),h('button',{className:'btn-primary-raise',type:'submit'},'Submit for Authority Review')))
   );
@@ -973,7 +1013,7 @@ function RepresentativePortal({ user }) {
   const [posts,setPosts]=useState([]),[notice,setNotice]=useState('');
   const [scheduleTarget,setScheduleTarget]=useState(null);
   const [scheduleForm,setScheduleForm]=useState({date_time:'',volunteers_needed:'20'});
-  async function load(){try{setPosts(await apiRequest(`/api/posts?community_id=${user.community_id}`))}catch(e){setNotice(e.message)}}
+  async function load(){try{if(!user||!user.community_id){setPosts([]);return;}setPosts(await apiRequest(`/api/posts?community_id=${user.community_id}`))}catch(e){setNotice(e.message)}}
   useEffect(()=>{if(user&&user.role==='Representative')load()},[user&&user.id]);
   async function update(id,status){try{await apiRequest(`/api/posts/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});await load()}catch(e){setNotice(e.message)}}
   async function schedule(e){
