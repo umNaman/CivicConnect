@@ -3,3 +3,4 @@ gunicorn
 psycopg[binary]>=3.1
 psycopg-pool>=3.2
 python-dotenv
+cloudinary

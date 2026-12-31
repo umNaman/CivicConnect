@@ -2,9 +2,11 @@ from dotenv import load_dotenv
 load_dotenv(override=False)
 
 from flask import Flask, render_template, request, jsonify, session
-import click, os, uuid, re, secrets, time, math, json
+import click, os, uuid, re, secrets, time, math, json, io
 import urllib.request
 import urllib.error
+import cloudinary
+import cloudinary.uploader
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -33,7 +35,100 @@ db_layer.init_app(app)
 _AUTH_RATE_BUCKETS = defaultdict(list)
 EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 MAX_IMAGE_DATA_URL_LEN = 262144  # 256 KB
+MAX_ISSUE_IMAGES = 3
+MAX_ISSUE_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
+ALLOWED_IMAGE_MIMES = {'image/jpeg', 'image/png', 'image/webp'}
 GOOGLE_MAPS_API_KEY = os.environ.get('GOOGLE_MAPS_API_KEY', '').strip()
+
+
+def is_cloudinary_configured():
+    return all(
+        os.environ.get(name, '').strip()
+        for name in ('CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET')
+    )
+
+
+def configure_cloudinary():
+    cloudinary.config(
+        cloud_name=os.environ.get('CLOUDINARY_CLOUD_NAME', '').strip(),
+        api_key=os.environ.get('CLOUDINARY_API_KEY', '').strip(),
+        api_secret=os.environ.get('CLOUDINARY_API_SECRET', '').strip(),
+        secure=True,
+    )
+
+
+def detect_image_mime(raw_bytes):
+    """Detect JPEG/PNG/WebP from actual file magic bytes (never trusts filename or browser Content-Type)."""
+    if not raw_bytes or len(raw_bytes) < 12:
+        return None
+    if raw_bytes.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if raw_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if raw_bytes[:4] == b'RIFF' and raw_bytes[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+
+def upload_image_to_cloudinary(raw_bytes, mime_type, public_id):
+    configure_cloudinary()
+    result = cloudinary.uploader.upload(
+        io.BytesIO(raw_bytes),
+        public_id=public_id,
+        folder='civicconnect/issues',
+        resource_type='image',
+        overwrite=False,
+        unique_filename=False,
+    )
+    url = str(result.get('secure_url') or '').strip()
+    storage_key = str(result.get('public_id') or '').strip()
+    if not url or not storage_key:
+        raise RuntimeError('Cloudinary returned an incomplete upload response.')
+    return {'image_url': url, 'storage_key': storage_key}
+
+
+def delete_cloudinary_asset(storage_key):
+    if not storage_key:
+        return
+    try:
+        configure_cloudinary()
+        cloudinary.uploader.destroy(storage_key, resource_type='image', invalidate=True)
+    except Exception:
+        pass
+
+
+def attach_post_images(conn, post_dicts):
+    """Attach ordered post_images metadata to each post dict in a single batched query."""
+    if not post_dicts:
+        return
+    for item in post_dicts:
+        item['images'] = []
+    ids = [int(item['id']) for item in post_dicts if item.get('id') is not None]
+    if not ids:
+        return
+    p = db_layer.ph()
+    placeholders = ','.join(p for _ in ids)
+    rows = conn.execute(
+        f'''
+        SELECT id, post_id, image_url, mime_type, file_size, created_at
+        FROM post_images
+        WHERE post_id IN ({placeholders})
+        ORDER BY id ASC
+        ''',
+        ids,
+    ).fetchall()
+    by_post = {}
+    for r in rows:
+        d = dict(r)
+        by_post.setdefault(d['post_id'], []).append({
+            'id': d['id'],
+            'image_url': d['image_url'],
+            'mime_type': d['mime_type'],
+            'file_size': d['file_size'],
+            'created_at': d['created_at'],
+        })
+    for item in post_dicts:
+        item['images'] = by_post.get(item.get('id'), [])
 
 POST_COMM_NAME_SQL = "CASE WHEN c.id IS NULL THEN 'General Public' WHEN c.status = 'Archived' THEN c.name || ' (Archived)' ELSE c.name END AS community_name"
 INIT_COMM_NAME_SQL = "CASE WHEN c.id IS NULL THEN 'Independent Initiative' WHEN c.status = 'Archived' THEN c.name || ' (Archived)' ELSE c.name END AS community_name"
@@ -425,6 +520,15 @@ def init_schema():
             created_at TEXT NOT NULL,
             UNIQUE(post_id, user_id)
         )''',
+        f'''CREATE TABLE IF NOT EXISTS post_images (
+            id {pk},
+            post_id INTEGER NOT NULL,
+            image_url TEXT NOT NULL,
+            storage_key TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        )''',
         f'''CREATE TABLE IF NOT EXISTS initiatives (
             id {pk},
             post_id INTEGER,
@@ -518,6 +622,7 @@ def init_schema():
         'CREATE INDEX IF NOT EXISTS idx_user_comms_user ON user_communities(user_id)',
         'CREATE INDEX IF NOT EXISTS idx_user_comms_comm ON user_communities(community_id)',
         'CREATE INDEX IF NOT EXISTS idx_post_support_post ON post_support(post_id)',
+        'CREATE INDEX IF NOT EXISTS idx_post_images_post ON post_images(post_id)',
     ]
     db_layer.execute_ddl_statements(conn, ddl_statements)
 
@@ -1389,6 +1494,7 @@ def get_posts():
         if radius_km is not None and (item['distance_km'] is None or item['distance_km'] > radius_km):
             continue
         results.append(item)
+    attach_post_images(conn, results)
     conn.close()
 
     if sort_by == 'closest' and q_lat is not None and q_lng is not None:
@@ -1421,6 +1527,7 @@ def get_single_post(tracking_id):
     # Comments
     c_rows = conn.execute(f'SELECT * FROM comments WHERE post_id={p} ORDER BY id ASC', (data['id'],)).fetchall()
     data['comments'] = [dict(c) for c in c_rows]
+    attach_post_images(conn, [data])
 
     conn.close()
     return jsonify(data)
@@ -1435,9 +1542,16 @@ def create_post():
     author_name = user['name']
     author_id = user['id']
 
-    data, err_resp = parse_json_object()
-    if err_resp:
-        return err_resp
+    is_multipart = bool(request.content_type and request.content_type.startswith('multipart/form-data'))
+    if is_multipart:
+        data = request.form
+        raw_files = [f for f in request.files.getlist('images') if f and (f.filename or f.mimetype)]
+    else:
+        data, err_resp = parse_json_object()
+        if err_resp:
+            return err_resp
+        raw_files = []
+
     post_type = str(data.get('type', 'ISSUE')).upper()
     title = str(data.get('title', '')).strip()
     description = str(data.get('description', '')).strip()
@@ -1471,6 +1585,26 @@ def create_post():
     if len(title) > 200 or len(description) > 5000 or len(public_location) > 300 or len(exact_location) > 500:
         return jsonify({'error': 'Submitted civic text exceeds the allowed length.'}), 400
 
+    # Validate all attached image files server-side BEFORE uploading anything or writing to DB.
+    validated_files = []
+    if raw_files:
+        if post_type != 'ISSUE':
+            return jsonify({'error': 'Image attachments are supported on civic issues only.'}), 400
+        if len(raw_files) > MAX_ISSUE_IMAGES:
+            return jsonify({'error': f'You can attach at most {MAX_ISSUE_IMAGES} images per issue.'}), 400
+        for fobj in raw_files:
+            raw_bytes = fobj.read(MAX_ISSUE_IMAGE_BYTES + 1)
+            if not raw_bytes:
+                return jsonify({'error': 'Uploaded image file is empty.'}), 400
+            if len(raw_bytes) > MAX_ISSUE_IMAGE_BYTES:
+                return jsonify({'error': 'Each image must be 5 MB or smaller.'}), 400
+            detected_mime = detect_image_mime(raw_bytes)
+            if detected_mime not in ALLOWED_IMAGE_MIMES:
+                return jsonify({'error': 'Only valid JPEG, PNG, and WebP images are allowed.'}), 400
+            validated_files.append((raw_bytes, detected_mime))
+        if not is_cloudinary_configured():
+            return jsonify({'error': 'Image uploads are not configured on this server. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET, or submit the issue without images.'}), 503
+
     if not public_location:
         public_location = ', '.join([x for x in (locality, city) if x])
 
@@ -1486,22 +1620,63 @@ def create_post():
         if not is_community_active_for_writes(community) or not is_community_member(conn, user['id'], community_id):
             conn.close()
             return jsonify({'error': 'Join an active community before posting inside it, or select General Public.'}), 403
-    new_id = db_layer.insert_returning_id(conn, f'''
-        INSERT INTO posts(tracking_id, type, title, description, category, locality, city, location, public_location, exact_location, lat, lng, community_id, author_id, author_name, status, support_count, permission_status, before_image, created_at, target_days)
-        VALUES({p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},1,'None',{p},{p},{p}) RETURNING id
-    ''', (tracking_id, post_type, title, description, category, locality, city, public_location, public_location, exact_location, lat, lng, community_id, author_id, author_name, initial_status, before_image, now_iso, target_days))
 
-    # Automatically register author's support
-    conn.execute(f'INSERT INTO post_support(post_id, user_id, created_at) VALUES({p},{p},{p}) ON CONFLICT DO NOTHING', (new_id, author_id, now_iso))
+    uploaded_assets = []
+    try:
+        for raw_bytes, detected_mime in validated_files:
+            public_id = f'issue_{uuid.uuid4().hex}'
+            asset = upload_image_to_cloudinary(raw_bytes, detected_mime, public_id)
+            asset['mime_type'] = detected_mime
+            asset['file_size'] = len(raw_bytes)
+            uploaded_assets.append(asset)
+    except Exception:
+        for asset in uploaded_assets:
+            delete_cloudinary_asset(asset.get('storage_key'))
+        conn.close()
+        return jsonify({'error': 'Image upload failed. Please try again or submit without images.'}), 502
 
-    log_activity(conn, tracking_id, f"{post_type.capitalize()} Created", f"{post_type.capitalize()} submitted by {author_name}.", now_iso)
-    if before_image:
-        log_activity(conn, tracking_id, 'Before Evidence Attached', 'Photographic evidence attached with initial report.', now_iso)
+    try:
+        primary_before = before_image or (uploaded_assets[0]['image_url'] if uploaded_assets else '')
+        new_id = db_layer.insert_returning_id(conn, f'''
+            INSERT INTO posts(tracking_id, type, title, description, category, locality, city, location, public_location, exact_location, lat, lng, community_id, author_id, author_name, status, support_count, permission_status, before_image, created_at, target_days)
+            VALUES({p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},1,'None',{p},{p},{p}) RETURNING id
+        ''', (tracking_id, post_type, title, description, category, locality, city, public_location, public_location, exact_location, lat, lng, community_id, author_id, author_name, initial_status, primary_before, now_iso, target_days))
 
-    conn.commit()
+        for asset in uploaded_assets:
+            conn.execute(f'''
+                INSERT INTO post_images(post_id, image_url, storage_key, mime_type, file_size, created_at)
+                VALUES({p},{p},{p},{p},{p},{p})
+            ''', (new_id, asset['image_url'], asset['storage_key'], asset['mime_type'], asset['file_size'], now_iso))
+
+        # Automatically register author's support
+        conn.execute(f'INSERT INTO post_support(post_id, user_id, created_at) VALUES({p},{p},{p}) ON CONFLICT DO NOTHING', (new_id, author_id, now_iso))
+
+        log_activity(conn, tracking_id, f"{post_type.capitalize()} Created", f"{post_type.capitalize()} submitted by {author_name}.", now_iso)
+        if uploaded_assets:
+            log_activity(conn, tracking_id, 'Before Evidence Attached', f'{len(uploaded_assets)} photo(s) attached with initial report.', now_iso)
+        elif before_image:
+            log_activity(conn, tracking_id, 'Before Evidence Attached', 'Photographic evidence attached with initial report.', now_iso)
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        for asset in uploaded_assets:
+            delete_cloudinary_asset(asset.get('storage_key'))
+        conn.close()
+        return jsonify({'error': 'Could not save the issue. Uploaded images have been cleaned up.'}), 500
+
     conn.close()
-
-    return jsonify({'tracking_id': tracking_id, 'id': new_id, 'status': initial_status, 'type': post_type}), 201
+    return jsonify({
+        'tracking_id': tracking_id,
+        'id': new_id,
+        'status': initial_status,
+        'type': post_type,
+        'images': [{
+            'image_url': a['image_url'],
+            'mime_type': a['mime_type'],
+            'file_size': a['file_size'],
+        } for a in uploaded_assets],
+    }), 201
 
 
 @app.put('/api/posts/<tracking_id>')

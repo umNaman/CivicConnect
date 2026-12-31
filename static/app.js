@@ -1451,34 +1451,111 @@ function RaiseModal({ user, communities, currentCommunity, initialType, onClose,
     exact_location: ''
   });
   const [loc, setLoc] = useState({ locationLabel: '', locality: '', city: '', lat: null, lng: null, locationSource: 'manual' });
+  const [selectedImages, setSelectedImages] = useState([]);
+  const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState('');
+  const selectedImagesRef = useRef([]);
+  selectedImagesRef.current = selectedImages;
+  useEffect(() => () => {
+    selectedImagesRef.current.forEach(item => { try { URL.revokeObjectURL(item.previewUrl); } catch (_) {} });
+  }, []);
   const change = e => setForm(Object.assign({}, form, { [e.target.name]: e.target.value }));
+
+  const MAX_ISSUE_IMAGES = 3;
+  const MAX_ISSUE_IMAGE_BYTES = 5 * 1024 * 1024;
+  const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+  function handleImageSelect(e) {
+    setNotice('');
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+    const remaining = MAX_ISSUE_IMAGES - selectedImages.length;
+    if (remaining <= 0) {
+      setNotice(`You can attach up to ${MAX_ISSUE_IMAGES} photos per issue.`);
+      return;
+    }
+    const next = [];
+    for (const file of files) {
+      if (next.length >= remaining) {
+        setNotice(`Only the first ${remaining} photo(s) were added (max ${MAX_ISSUE_IMAGES} per issue).`);
+        break;
+      }
+      if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+        setNotice(`"${file.name}" is not a supported image format. Please choose JPEG, PNG, or WebP.`);
+        continue;
+      }
+      if (file.size > MAX_ISSUE_IMAGE_BYTES) {
+        setNotice(`"${file.name}" exceeds the 5 MB size limit.`);
+        continue;
+      }
+      next.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, file, previewUrl: URL.createObjectURL(file) });
+    }
+    if (next.length) setSelectedImages(prev => prev.concat(next));
+  }
+
+  function removeImage(id) {
+    setSelectedImages(prev => {
+      const target = prev.find(item => item.id === id);
+      if (target) { try { URL.revokeObjectURL(target.previewUrl); } catch (_) {} }
+      return prev.filter(item => item.id !== id);
+    });
+  }
 
   async function submit(e) {
     e.preventDefault(); setNotice('');
+    if (submitting) return;
     try {
       const publicLocation = String(loc.locationLabel || '').trim();
       if (!publicLocation) throw new Error('Please search, pin on the map, or enter a location.');
       const hasCoords = window.isValidCoord(loc.lat, loc.lng);
-      await apiRequest('/api/posts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: isProposal ? 'PROPOSAL' : 'ISSUE',
-          community_id: form.community_id ? Number(form.community_id) : null,
-          title: form.title,
-          description: form.description,
-          category: form.category,
-          public_location: publicLocation,
-          locality: loc.locality || '',
-          city: loc.city || '',
-          exact_location: isProposal ? '' : form.exact_location,
-          lat: hasCoords ? Number(loc.lat) : null,
-          lng: hasCoords ? Number(loc.lng) : null
-        })
-      });
+      setSubmitting(true);
+      if (!isProposal && selectedImages.length > 0) {
+        const fd = new FormData();
+        fd.append('type', 'ISSUE');
+        if (form.community_id) fd.append('community_id', String(Number(form.community_id)));
+        fd.append('title', form.title);
+        fd.append('description', form.description);
+        fd.append('category', form.category);
+        fd.append('public_location', publicLocation);
+        fd.append('locality', loc.locality || '');
+        fd.append('city', loc.city || '');
+        fd.append('exact_location', form.exact_location || '');
+        if (hasCoords) {
+          fd.append('lat', String(Number(loc.lat)));
+          fd.append('lng', String(Number(loc.lng)));
+        }
+        selectedImages.forEach(item => fd.append('images', item.file));
+        const headers = typeof window.csrfHeaders === 'function' ? window.csrfHeaders() : {};
+        const res = await fetch('/api/posts', { method: 'POST', headers, body: fd });
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok) throw new Error(data.error || 'Could not publish issue with images.');
+      } else {
+        await apiRequest('/api/posts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: isProposal ? 'PROPOSAL' : 'ISSUE',
+            community_id: form.community_id ? Number(form.community_id) : null,
+            title: form.title,
+            description: form.description,
+            category: form.category,
+            public_location: publicLocation,
+            locality: loc.locality || '',
+            city: loc.city || '',
+            exact_location: isProposal ? '' : form.exact_location,
+            lat: hasCoords ? Number(loc.lat) : null,
+            lng: hasCoords ? Number(loc.lng) : null
+          })
+        });
+      }
       onSuccess();
-    } catch (err) { setNotice(err.message); }
+    } catch (err) {
+      setNotice(err.message);
+    } finally {
+      setSubmitting(false);
+    }
   }
   return h(ModalFrame, { title: isProposal ? 'Suggest an Idea' : 'Raise Civic Issue', onClose },
     h('form', { onSubmit: submit },
@@ -1491,8 +1568,35 @@ function RaiseModal({ user, communities, currentCommunity, initialType, onClose,
       h(Field, { label: 'Category', name: 'category', type: 'select', value: form.category, onChange: change }, ['General','Roads','Water','Sanitation','Electricity','Environment','Parks'].map(v => h('option', { key: v }, v))),
       h(LocationPickerMap, { value: loc, onChange: setLoc, label: 'Location (search, pin on map, or enter manually)', required: true }),
       !isProposal && h(Field, { label: 'Private landmark note (optional, visible only to you)', name: 'exact_location', value: form.exact_location, onChange: change }),
+      !isProposal && h('div', { className: 'form-group issue-upload-group' },
+        h('label', { className: 'form-label', htmlFor: 'issue-images-input' }, 'Photos (optional)'),
+        h('input', {
+          id: 'issue-images-input',
+          type: 'file',
+          accept: 'image/jpeg,image/png,image/webp',
+          multiple: true,
+          disabled: selectedImages.length >= MAX_ISSUE_IMAGES || submitting,
+          onChange: handleImageSelect,
+          className: 'form-input issue-upload-input'
+        }),
+        h('p', { className: 'post-item-sub', style: { marginTop: '4px', marginBottom: 0 } }, `Up to ${MAX_ISSUE_IMAGES} images (JPEG, PNG, or WebP, max 5 MB each).`),
+        selectedImages.length > 0 && h('div', { className: 'issue-upload-preview-grid' },
+          selectedImages.map((item, idx) => h('div', { key: item.id, className: 'issue-upload-thumb' },
+            h('img', { src: item.previewUrl, alt: `Selected photo ${idx + 1}` }),
+            h('button', {
+              type: 'button',
+              className: 'issue-upload-remove',
+              'aria-label': `Remove photo ${idx + 1}`,
+              disabled: submitting,
+              onClick: () => removeImage(item.id)
+            }, '×')
+          ))
+        )
+      ),
       h(Notice, { message: notice, error: true }),
-      h('button', { className: 'btn-primary-raise', type: 'submit' }, isProposal ? 'Submit Idea' : 'Publish Issue')
+      h('button', { className: 'btn-primary-raise', type: 'submit', disabled: submitting },
+        submitting ? (selectedImages.length > 0 ? 'Uploading...' : 'Submitting...') : (isProposal ? 'Submit Idea' : 'Publish Issue')
+      )
     )
   );
 }
@@ -1722,7 +1826,14 @@ function IssuesPage({ user, currentCommunity, requireAuth, onOpenRaise }) {
   const [sortBy,setSortBy]=useState('newest');
   const [userCoords,setUserCoords]=useState(null);
   const [gpsMsg,setGpsMsg]=useState('');
-  const [comment,setComment]=useState(''), [notice,setNotice]=useState(''), [modalNotice,setModalNotice]=useState('');
+  const [comment,setComment]=useState(''), [notice,setNotice]=useState(''), [modalNotice,setModalNotice]=useState(''), [lightboxUrl,setLightboxUrl]=useState('');
+
+  useEffect(()=>{
+    if(!lightboxUrl) return;
+    const onKey = e => { if(e.key === 'Escape') setLightboxUrl(''); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  },[lightboxUrl]);
 
   async function load(overrides = {}){
     try{
@@ -1792,15 +1903,31 @@ function IssuesPage({ user, currentCommunity, requireAuth, onOpenRaise }) {
     gpsMsg && h(Notice,{message:gpsMsg,error:/denied|not supported/i.test(gpsMsg)}),
     h(Notice,{message:notice,error:true}),
     h('section',{className:'dash-card'},
-      posts.length ? h('div',{className:'post-list'},posts.map(p=>h('article',{className:'post-list-item',key:p.id,onClick:()=>openPost(p.tracking_id)},h('div',{className:'post-item-info'},h('div',{className:'post-item-title-row'},h('h3',{className:'post-item-title'},p.title),h('span',{className:`badge ${p.type.toLowerCase()}`},p.type)),h('p',{className:'post-item-sub'},`${p.community_name} • ${p.tracking_id} • ${p.public_location}${p.distance_km!=null?' • '+p.distance_km+' km away':''} • ${p.author_name}`)),h('div',{className:'post-item-right'},h('span',{className:'supporter-count-pill'},`${p.support_count} supports`),h('span',{className:'badge update'},p.status)))))
+      posts.length ? h('div',{className:'post-list'},posts.map(p=>h('article',{className:'post-list-item',key:p.id,onClick:()=>openPost(p.tracking_id)},
+        p.images && p.images.length > 0 && h('div',{className:'issue-card-thumb-wrap'},
+          h('img',{src:p.images[0].image_url,alt:`Photo for ${p.title}`,className:'issue-card-thumb',loading:'lazy'}),
+          p.images.length > 1 && h('span',{className:'issue-card-thumb-count'},`+${p.images.length - 1}`)
+        ),
+        h('div',{className:'post-item-info'},h('div',{className:'post-item-title-row'},h('h3',{className:'post-item-title'},p.title),h('span',{className:`badge ${p.type.toLowerCase()}`},p.type)),h('p',{className:'post-item-sub'},`${p.community_name} • ${p.tracking_id} • ${p.public_location}${p.distance_km!=null?' • '+p.distance_km+' km away':''} • ${p.author_name}`)),h('div',{className:'post-item-right'},h('span',{className:'supporter-count-pill'},`${p.support_count} supports`),h('span',{className:'badge update'},p.status)))))
         : h('p',{className:'post-item-sub'},'No issues found for this filter.')
     ),
-    selected&&h(ModalFrame,{title:`${selected.tracking_id} — ${selected.title}`,onClose:()=>{setSelected(null);setModalNotice('')}},h('p',null,selected.description),h('p',{className:'post-item-sub'},`${selected.community_name || 'General Public'} • ${selected.public_location} • ${selected.status} • ${selected.overdue_label}`),
+    selected&&h(ModalFrame,{title:`${selected.tracking_id} — ${selected.title}`,onClose:()=>{setSelected(null);setModalNotice('');setLightboxUrl('')}},h('p',null,selected.description),h('p',{className:'post-item-sub'},`${selected.community_name || 'General Public'} • ${selected.public_location} • ${selected.status} • ${selected.overdue_label}`),
+      selected.images && selected.images.length > 0 && h('div',{className:'issue-detail-gallery'},
+        selected.images.map((img,idx)=>h('button',{key:img.id||idx,type:'button',className:'issue-detail-gallery-btn',onClick:()=>setLightboxUrl(img.image_url),'aria-label':`Enlarge photo ${idx+1}`},
+          h('img',{src:img.image_url,alt:`Issue photo ${idx+1}`,className:'issue-detail-gallery-img',loading:'lazy'})
+        ))
+      ),
       (()=>{const urls=window.buildExternalMapUrls(selected);return h('div',{className:'external-map-links'},
         h('a',{href:urls.google,target:'_blank',rel:'noopener noreferrer',className:'btn-external-map'},'Open in Google Maps'),
         h('a',{href:urls.apple,target:'_blank',rel:'noopener noreferrer',className:'btn-external-map'},'Open in Apple Maps')
       );})(),
-      h(Notice,{message:modalNotice,error:true}),h('button',{className:'btn-auth-register',onClick:()=>requireAuth(()=>support(selected.tracking_id))},selected.type==='ISSUE'?"I'm Affected":'Support Proposal'),user&&selected.author_id===user.id&&selected.status==='Resolved'&&h('div',{className:'comment-input-row'},h('button',{className:'btn-auth-register',onClick:()=>verify('resolved')},'Confirm Resolved'),h('button',{className:'btn-auth-signin',onClick:()=>verify('still_exists')},'Issue Still Exists')),h('div',{className:'comments-container'},(selected.comments||[]).map(c=>h('div',{className:'comment-bubble',key:c.id},h('div',{className:'comment-author-row'},h('span',{className:'comment-author-name'},c.user_name),h('span',{className:'update-time'},c.created_at)),h('p',{className:'comment-body'},c.content))),user&&h('form',{className:'comment-input-row',onSubmit:addComment},h('input',{className:'form-input',value:comment,onChange:e=>setComment(e.target.value),placeholder:'Add a discussion comment'}),h('button',{className:'btn-auth-register',type:'submit'},'Post'))))
+      h(Notice,{message:modalNotice,error:true}),h('button',{className:'btn-auth-register',onClick:()=>requireAuth(()=>support(selected.tracking_id))},selected.type==='ISSUE'?"I'm Affected":'Support Proposal'),user&&selected.author_id===user.id&&selected.status==='Resolved'&&h('div',{className:'comment-input-row'},h('button',{className:'btn-auth-register',onClick:()=>verify('resolved')},'Confirm Resolved'),h('button',{className:'btn-auth-signin',onClick:()=>verify('still_exists')},'Issue Still Exists')),h('div',{className:'comments-container'},(selected.comments||[]).map(c=>h('div',{className:'comment-bubble',key:c.id},h('div',{className:'comment-author-row'},h('span',{className:'comment-author-name'},c.user_name),h('span',{className:'update-time'},c.created_at)),h('p',{className:'comment-body'},c.content))),user&&h('form',{className:'comment-input-row',onSubmit:addComment},h('input',{className:'form-input',value:comment,onChange:e=>setComment(e.target.value),placeholder:'Add a discussion comment'}),h('button',{className:'btn-auth-register',type:'submit'},'Post')))),
+    lightboxUrl && h('div',{className:'lightbox-backdrop',role:'dialog','aria-modal':'true','aria-label':'Enlarged issue photo',onClick:()=>setLightboxUrl('')},
+      h('div',{className:'lightbox-inner',onClick:e=>e.stopPropagation()},
+        h('button',{type:'button',className:'lightbox-close','aria-label':'Close enlarged photo',onClick:()=>setLightboxUrl('')},'×'),
+        h('img',{src:lightboxUrl,alt:'Enlarged issue attachment',className:'lightbox-img'})
+      )
+    )
   );
 }
 
