@@ -9,7 +9,7 @@ def test_clean_schema_starts_with_zero_records(client):
     assert stats['active_issues'] == 0
     assert stats['active_initiatives'] == 0
     assert stats['pending_permissions'] == 0
-    assert stats['volunteering_hours'] == 0.0
+    assert 'volunteering_hours' not in stats
     assert client.get('/api/communities').get_json() == []
     assert client.get('/api/posts').get_json() == []
     assert client.get('/api/initiatives').get_json() == []

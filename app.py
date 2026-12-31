@@ -2,9 +2,11 @@ from dotenv import load_dotenv
 load_dotenv(override=False)
 
 from flask import Flask, render_template, request, jsonify, session
-import click, os, uuid, re, secrets, time
+import click, os, uuid, re, secrets, time, math, json
+import urllib.request
+import urllib.error
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from werkzeug.security import generate_password_hash, check_password_hash
 import db as db_layer
 
@@ -31,6 +33,62 @@ db_layer.init_app(app)
 _AUTH_RATE_BUCKETS = defaultdict(list)
 EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 MAX_IMAGE_DATA_URL_LEN = 262144  # 256 KB
+GOOGLE_MAPS_API_KEY = os.environ.get('GOOGLE_MAPS_API_KEY', '').strip()
+
+POST_COMM_NAME_SQL = "CASE WHEN c.id IS NULL THEN 'General Public' WHEN c.status = 'Archived' THEN c.name || ' (Archived)' ELSE c.name END AS community_name"
+INIT_COMM_NAME_SQL = "CASE WHEN c.id IS NULL THEN 'Independent Initiative' WHEN c.status = 'Archived' THEN c.name || ' (Archived)' ELSE c.name END AS community_name"
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def parse_scheduled_utc(ts_str):
+    """Parse stored ISO timestamp as timezone-aware UTC (treats legacy naive timestamps as UTC)."""
+    raw = str(ts_str or '').strip()
+    if not raw:
+        return None
+    if raw.endswith('Z'):
+        raw = raw[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def normalize_community_dict(row):
+    """Normalize community status without modifying stored DB rows."""
+    item = dict(row)
+    raw_status = item.get('status') or 'Approved'
+    del_at = (item.get('deletion_scheduled_at') or '').strip()
+    is_scheduled = bool(del_at) and int(item.get('member_count') or 0) == 0 and raw_status not in ('Rejected', 'Archived')
+    item['deletion_scheduled_at'] = del_at
+    item['is_scheduled_for_deletion'] = is_scheduled
+    if raw_status in ('Rejected', 'Archived'):
+        item['status'] = raw_status
+    elif is_scheduled:
+        item['status'] = 'Scheduled for Deletion'
+    else:
+        item['status'] = 'Active'
+    return item
+
+
+def is_community_active_for_writes(row):
+    """True when a community can accept new posts, discussions, or initiatives."""
+    if not row:
+        return False
+    norm = normalize_community_dict(row)
+    return norm['status'] == 'Active'
+
+
+def archive_community_safely(conn, cid):
+    """Archive an empty community while preserving historical community attribution on posts/initiatives/discussions."""
+    p = db_layer.ph()
+    conn.execute(f'UPDATE users SET community_id=NULL WHERE community_id={p}', (cid,))
+    conn.execute(f"UPDATE communities SET status='Archived', member_count=0, deletion_scheduled_at='' WHERE id={p}", (cid,))
 
 
 def get_or_create_csrf_token():
@@ -70,6 +128,14 @@ def check_rate_limit(bucket_key, limit=20, window_seconds=300):
     return True
 
 
+def parse_json_object():
+    """Parse request body and require a JSON object (dict). Returns (dict, None) or (None, error_response)."""
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify({'error': 'Invalid request payload. Expected a JSON object.'}), 400)
+    return data, None
+
+
 def parse_optional_int_arg(name):
     """Parse an optional integer query parameter, treating null/undefined/empty as None."""
     raw = request.args.get(name)
@@ -79,6 +145,40 @@ def parse_optional_int_arg(name):
     if not cleaned or cleaned.lower() in ('null', 'undefined', 'none'):
         return None
     return int(cleaned)
+
+
+def parse_optional_coords(raw_lat, raw_lng):
+    """Validate an optional lat/lng pair. Returns (None, None) if both omitted/empty."""
+    if raw_lat in (None, '') and raw_lng in (None, ''):
+        return None, None
+    if raw_lat in (None, '') or raw_lng in (None, '') or isinstance(raw_lat, bool) or isinstance(raw_lng, bool):
+        raise ValueError('Both latitude and longitude must be valid numbers when provided.')
+    try:
+        lat = float(raw_lat)
+        lng = float(raw_lng)
+    except (TypeError, ValueError):
+        raise ValueError('Invalid map coordinates.')
+    if not (math.isfinite(lat) and -90.0 <= lat <= 90.0 and math.isfinite(lng) and -180.0 <= lng <= 180.0):
+        raise ValueError('Map coordinates are out of valid range.')
+    return lat, lng
+
+
+def haversine_km(lat1, lng1, lat2, lng2):
+    """Return great-circle distance in kilometers between two valid coordinates."""
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def is_valid_coord_pair(raw_lat, raw_lng):
+    try:
+        lat, lng = parse_optional_coords(raw_lat, raw_lng)
+        return lat is not None and lng is not None
+    except ValueError:
+        return False
 
 
 def validate_image_ref(value):
@@ -124,7 +224,10 @@ def get_current_user():
     if not user:
         session.clear()
         return None
-    return dict(user)
+    result = dict(user)
+    # Simplified Resident-only product model: legacy stored roles do not grant privileged access.
+    result['role'] = 'Resident'
+    return result
 
 
 def is_community_member(conn, user_id, community_id):
@@ -144,17 +247,8 @@ def user_has_any_community(conn, user_id):
 
 
 def is_community_representative(conn, user, community_id):
-    """Check that a Representative actually holds Representative scope in this community."""
-    if not user or user.get('role') != 'Representative':
-        return False
-    p = db_layer.ph()
-    row = conn.execute(
-        f'SELECT role FROM user_communities WHERE user_id={p} AND community_id={p}',
-        (user['id'], community_id)
-    ).fetchone()
-    if not row:
-        return False
-    return row['role'] == 'Representative'
+    """Legacy helper kept inert under the simplified Resident-only product model."""
+    return False
 
 
 def calculate_priority_and_sla(row_dict):
@@ -219,12 +313,12 @@ def calculate_priority_and_sla(row_dict):
     return row_dict
 
 
-def sanitize_post_privacy(post_dict, current_user=None):
+def sanitize_post_privacy(post_dict, current_user=None, conn=None):
     """
     Public Map & Feed Privacy:
     Do not expose a resident's exact home address or precise private complaint location on the public Activity Map or public feeds.
-    Only the post author, community representatives, and municipal authorities can view exact_location.
-    For all public feeds, maps, and search results, location is sanitized to an approximate civic location / landmark / neighbourhood.
+    Only the post author, verified community representatives of that community, and municipal authorities can view exact_location and unrounded coordinates.
+    For all public feeds, maps, and search results, location is sanitized to an approximate civic location and coordinates are rounded to 3 decimal places.
     """
     res = dict(post_dict)
     pub_loc = res.get('public_location') or res.get('location') or ''
@@ -237,19 +331,17 @@ def sanitize_post_privacy(post_dict, current_user=None):
     res['location'] = pub_loc
     res['public_location'] = pub_loc
 
-    # Determine if current viewer is privileged (author, representative, or authority)
-    is_privileged = False
-    if current_user:
-        role = current_user.get('role')
-        if role == 'Authority':
-            is_privileged = True
-        elif role == 'Representative' and current_user.get('community_id') == res.get('community_id'):
-            is_privileged = True
-        elif current_user.get('id') == res.get('author_id'):
-            is_privileged = True
+    # Only the post author can view exact_location and unrounded coordinates.
+    is_privileged = bool(current_user and current_user.get('id') == res.get('author_id'))
 
     if not is_privileged:
         res['exact_location'] = None
+        for coord_key in ('lat', 'lng'):
+            if res.get(coord_key) is not None:
+                try:
+                    res[coord_key] = round(float(res[coord_key]), 3)
+                except (TypeError, ValueError):
+                    res[coord_key] = None
 
     return res
 
@@ -460,6 +552,7 @@ def init_schema():
     ensure_column('communities', 'status', "TEXT DEFAULT 'Approved'")
     ensure_column('communities', 'creator_id', "INTEGER DEFAULT 1")
     ensure_column('communities', 'reason', "TEXT DEFAULT ''")
+    ensure_column('communities', 'deletion_scheduled_at', "TEXT DEFAULT ''")
 
     ensure_column('initiatives', 'locality', "TEXT DEFAULT 'Sector 12'")
     ensure_column('initiatives', 'city', "TEXT DEFAULT 'Noida'")
@@ -507,15 +600,15 @@ def auth_me():
     p = db_layer.ph()
     conn = db()
     user_comms = conn.execute(f'''
-        SELECT c.id, c.name, c.locality, c.city, c.member_count, c.status, uc.role as membership_role
+        SELECT c.id, c.name, c.locality, c.city, c.member_count, c.status, c.deletion_scheduled_at, uc.role as membership_role
         FROM user_communities uc
         JOIN communities c ON uc.community_id = c.id
-        WHERE uc.user_id={p}
+        WHERE uc.user_id={p} AND c.status NOT IN ('Rejected', 'Archived')
         ORDER BY CASE WHEN c.id={p} THEN 0 ELSE 1 END ASC, c.name ASC
     ''', (user['id'], user['community_id'])).fetchall()
 
     user['communities'] = [c['id'] for c in user_comms]
-    user['joined_communities'] = [dict(c) for c in user_comms]
+    user['joined_communities'] = [normalize_community_dict(c) for c in user_comms]
     conn.close()
 
     return jsonify({'user': user, 'csrf_token': get_or_create_csrf_token()})
@@ -527,7 +620,9 @@ def auth_register():
     if not check_rate_limit(f'register:{client_ip}', limit=15, window_seconds=300):
         return jsonify({'error': 'Too many registration attempts. Please try again later.'}), 429
 
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     name = str(data.get('name', '')).strip()
     email = str(data.get('email', '')).strip().lower()
     password = str(data.get('password', ''))
@@ -550,10 +645,10 @@ def auth_register():
     p = db_layer.ph()
     conn = db()
     if community_id is not None:
-        community = conn.execute(f"SELECT id FROM communities WHERE id={p} AND status='Approved'", (community_id,)).fetchone()
+        community = conn.execute(f"SELECT id FROM communities WHERE id={p} AND status NOT IN ('Rejected', 'Archived')", (community_id,)).fetchone()
         if not community:
             conn.close()
-            return jsonify({'error': 'Please select an approved community.'}), 400
+            return jsonify({'error': 'Selected community was not found.'}), 400
     existing = conn.execute(f'SELECT id FROM users WHERE email={p}', (email,)).fetchone()
     if existing:
         conn.close()
@@ -595,7 +690,9 @@ def auth_login():
     if not check_rate_limit(f'login:{client_ip}', limit=20, window_seconds=300):
         return jsonify({'error': 'Too many sign-in attempts. Please try again later.'}), 429
 
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     email = str(data.get('email', '')).strip().lower()
     password = str(data.get('password', ''))
 
@@ -627,7 +724,7 @@ def auth_login():
             'id': user['id'],
             'name': user['name'],
             'email': user['email'],
-            'role': user['role'],
+            'role': 'Resident',
             'community_id': user['community_id'],
             'avatar': user['avatar'],
             'communities': comm_ids
@@ -642,46 +739,226 @@ def auth_logout():
 
 
 # ==============================================================================
-# Communities API (Discovery, Joining, Switching & Creation Workflow)
+# Maps & Location Search Configuration API (Server-side Google Places Proxy)
+# ==============================================================================
+
+@app.get('/api/config/maps')
+def maps_config():
+    return jsonify({
+        'google_places_enabled': bool(GOOGLE_MAPS_API_KEY),
+        'country_code': 'in',
+    })
+
+
+@app.get('/api/places/autocomplete')
+def places_autocomplete():
+    client_ip = request.remote_addr or 'unknown'
+    if not check_rate_limit(f'places_ac:{client_ip}', limit=30, window_seconds=300):
+        return jsonify({'provider': 'google', 'error': 'Too many location search requests. Please try again shortly.'}), 429
+    if not GOOGLE_MAPS_API_KEY:
+        return jsonify({'provider': 'none', 'suggestions': []}), 503
+    q = str(request.args.get('q', '')).strip()
+    if len(q) < 3:
+        return jsonify({'provider': 'google', 'suggestions': []})
+    payload = json.dumps({
+        'input': q,
+        'includedRegionCodes': ['in'],
+        'languageCode': 'en',
+    }).encode('utf-8')
+    req = urllib.request.Request(
+        'https://places.googleapis.com/v1/places:autocomplete',
+        data=payload,
+        headers={
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': GOOGLE_MAPS_API_KEY,
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return jsonify({'provider': 'google', 'error': 'Google Places lookup failed.'}), 502
+
+    suggestions = []
+    for item in (data.get('suggestions') or [])[:8]:
+        pred = item.get('placePrediction') or {}
+        place_id = pred.get('placeId')
+        text_obj = pred.get('text') or {}
+        label = text_obj.get('text') or ''
+        if place_id and label:
+            suggestions.append({
+                'place_id': place_id,
+                'display_name': label,
+                'provider': 'google',
+            })
+    return jsonify({'provider': 'google', 'suggestions': suggestions})
+
+
+@app.get('/api/places/details')
+def places_details():
+    client_ip = request.remote_addr or 'unknown'
+    if not check_rate_limit(f'places_det:{client_ip}', limit=30, window_seconds=300):
+        return jsonify({'error': 'Too many location detail requests. Please try again shortly.'}), 429
+    if not GOOGLE_MAPS_API_KEY:
+        return jsonify({'error': 'Google Places is not configured.'}), 503
+    place_id = str(request.args.get('place_id', '')).strip()
+    if not place_id or not re.match(r'^[A-Za-z0-9_-]{10,200}$', place_id):
+        return jsonify({'error': 'Invalid place_id.'}), 400
+    url = f'https://places.googleapis.com/v1/places/{place_id}'
+    req = urllib.request.Request(
+        url,
+        headers={
+            'X-Goog-Api-Key': GOOGLE_MAPS_API_KEY,
+            'X-Goog-FieldMask': 'id,displayName,formattedAddress,location,addressComponents',
+        },
+        method='GET',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return jsonify({'error': 'Google Place details lookup failed.'}), 502
+
+    loc = data.get('location') or {}
+    lat = loc.get('latitude')
+    lng = loc.get('longitude')
+    if not is_valid_coord_pair(lat, lng):
+        return jsonify({'error': 'Place coordinates unavailable.'}), 404
+    locality = ''
+    city = ''
+    for comp in data.get('addressComponents') or []:
+        types = comp.get('types') or []
+        if not locality and ('sublocality_level_1' in types or 'sublocality' in types or 'neighborhood' in types):
+            locality = comp.get('longText') or comp.get('shortText') or ''
+        if not city and ('locality' in types or 'administrative_area_level_2' in types):
+            city = comp.get('longText') or comp.get('shortText') or ''
+    display = (data.get('displayName') or {}).get('text') or ''
+    formatted = data.get('formattedAddress') or display
+    short_label = display if display and display.lower() not in formatted.lower()[:len(display)+2] else formatted.split(',')[0:3]
+    if isinstance(short_label, list):
+        label = ', '.join(x.strip() for x in short_label if x.strip())
+    else:
+        label = f"{display}, {formatted.split(',')[0].strip()}" if formatted else display
+    return jsonify({
+        'display_name': label or formatted,
+        'formatted_address': formatted,
+        'locality': locality,
+        'city': city,
+        'lat': round(float(lat), 5),
+        'lng': round(float(lng), 5),
+        'provider': 'google',
+    })
+
+
+# ==============================================================================
+# Communities API (Direct WhatsApp-style Discovery, Creation, Joining & Leaving)
 # ==============================================================================
 
 @app.get('/api/communities')
 def list_communities():
-    user = get_current_user()
-    p = db_layer.ph()
     conn = db()
-    if user and user.get('role') in ('Authority', 'Admin'):
-        rows = conn.execute('SELECT * FROM communities ORDER BY id ASC').fetchall()
-    elif user:
-        rows = conn.execute(f"SELECT * FROM communities WHERE status='Approved' OR creator_id={p} ORDER BY id ASC", (user['id'],)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM communities WHERE status='Approved' ORDER BY id ASC").fetchall()
+    rows = conn.execute('''
+        SELECT c.*, u.name AS creator_name
+        FROM communities c
+        LEFT JOIN users u ON c.creator_id = u.id
+        WHERE c.status NOT IN ('Rejected', 'Archived')
+        ORDER BY c.id ASC
+    ''').fetchall()
     conn.close()
-    return jsonify([dict(r) for r in rows])
+    return jsonify([normalize_community_dict(r) for r in rows])
+
+
+@app.get('/api/communities/similar')
+def find_similar_communities():
+    """Suggest existing active communities matching name, locality, city, or proximity before creating a new one."""
+    name = str(request.args.get('name', '')).strip().lower()
+    locality = str(request.args.get('locality', '')).strip().lower()
+    city = str(request.args.get('city', '')).strip().lower()
+    try:
+        q_lat, q_lng = parse_optional_coords(request.args.get('lat'), request.args.get('lng'))
+    except ValueError:
+        q_lat, q_lng = None, None
+
+    stop_words = {'the', 'and', 'for', 'of', 'in', 'community', 'society', 'residents', 'group', 'association', 'welfare', 'rwa'}
+    name_tokens = {t for t in re.split(r'[^a-z0-9]+', name) if len(t) >= 2 and t not in stop_words}
+
+    conn = db()
+    rows = conn.execute('''
+        SELECT c.*, u.name AS creator_name
+        FROM communities c
+        LEFT JOIN users u ON c.creator_id = u.id
+        WHERE c.status NOT IN ('Rejected', 'Archived')
+        ORDER BY c.id ASC
+    ''').fetchall()
+    conn.close()
+
+    matches = []
+    for r in rows:
+        c = normalize_community_dict(r)
+        c_name = (c.get('name') or '').lower()
+        c_loc = (c.get('locality') or '').lower()
+        c_city = (c.get('city') or '').lower()
+        c_tokens = {t for t in re.split(r'[^a-z0-9]+', c_name) if len(t) >= 2 and t not in stop_words}
+
+        score = 0
+        reasons = []
+        if name and c_name and (name in c_name or c_name in name):
+            score += 4
+            reasons.append('Similar name')
+        else:
+            overlap = name_tokens & c_tokens
+            if overlap:
+                score += 2 * len(overlap)
+                reasons.append('Similar name')
+
+        if locality and c_loc and (locality in c_loc or c_loc in locality):
+            score += 2
+            reasons.append('Same locality')
+        if city and c_city and (city == c_city or city in c_city or c_city in city):
+            score += 1
+            reasons.append('Same city')
+
+        dist_km = None
+        if q_lat is not None and q_lng is not None and is_valid_coord_pair(c.get('lat'), c.get('lng')):
+            dist_km = round(haversine_km(q_lat, q_lng, float(c['lat']), float(c['lng'])), 2)
+            c['distance_km'] = dist_km
+            if dist_km <= 5.0:
+                score += 2
+                reasons.append(f'{dist_km} km away')
+
+        if score >= 2:
+            c['match_score'] = score
+            c['match_reasons'] = reasons
+            matches.append(c)
+
+    matches.sort(key=lambda item: (-item['match_score'], item.get('distance_km') if item.get('distance_km') is not None else 999999, item['id']))
+    return jsonify(matches[:5])
 
 
 @app.post('/api/communities')
 def create_community():
     user = get_current_user()
     if not user:
-        return jsonify({'error': 'Please sign in to request a new community.'}), 401
-    if user.get('role') != 'Resident':
-        return jsonify({'error': 'Community creation requests must be submitted by a resident account.'}), 403
+        return jsonify({'error': 'Please sign in to create a community.'}), 401
 
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     name = str(data.get('name', '')).strip()
     locality = str(data.get('locality', '')).strip()
     city = str(data.get('city', '')).strip()
     desc = str(data.get('description', '')).strip()
     reason = str(data.get('reason', '')).strip()
     try:
-        lat = float(data.get('lat', 28.5355))
-        lng = float(data.get('lng', 77.3910))
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Invalid map coordinates.'}), 400
+        lat, lng = parse_optional_coords(data.get('lat'), data.get('lng'))
+    except ValueError as err:
+        return jsonify({'error': str(err)}), 400
 
     if not name or not locality or not city:
         return jsonify({'error': 'Community name, locality, and city are required.'}), 400
+    if len(name) > 120 or len(locality) > 120 or len(city) > 120 or len(desc) > 1000:
+        return jsonify({'error': 'Submitted community text exceeds the allowed length.'}), 400
 
     p = db_layer.ph()
     conn = db()
@@ -689,51 +966,31 @@ def create_community():
     location_str = f"{locality}, {city}"
     cid = db_layer.insert_returning_id(conn, f'''
         INSERT INTO communities(name, location, locality, city, lat, lng, description, reason, creator_id, member_count, created_at, status)
-        VALUES({p},{p},{p},{p},{p},{p},{p},{p},{p},1,{p},'Pending') RETURNING id
+        VALUES({p},{p},{p},{p},{p},{p},{p},{p},{p},1,{p},'Approved') RETURNING id
     ''', (name, location_str, locality, city, lat, lng, desc, reason, user['id'], now_iso))
 
-    # Automatically add creator to user_communities
+    # Automatically add creator to user_communities as first member
     conn.execute(f'INSERT INTO user_communities(user_id, community_id, joined_at) VALUES({p},{p},{p}) ON CONFLICT DO NOTHING', (user['id'], cid, now_iso))
+    if not user.get('community_id'):
+        conn.execute(f'UPDATE users SET community_id={p} WHERE id={p}', (cid, user['id']))
     conn.commit()
     conn.close()
 
     return jsonify({
-        'message': 'Community creation request submitted. It is now awaiting Authority review.',
+        'message': f'{name} is now active and you have joined as its first member.',
         'id': cid,
-        'status': 'Pending'
+        'status': 'Active'
     }), 201
 
 
 @app.post('/api/communities/<int:cid>/approve')
 def approve_community(cid):
-    user = get_current_user()
-    if not user or user.get('role') not in ('Authority', 'Admin'):
-        return jsonify({'error': 'Unauthorized. Only Civic Authorities can approve communities.'}), 403
-    p = db_layer.ph()
-    conn = db()
-    cur = conn.execute(f"UPDATE communities SET status='Approved' WHERE id={p} AND status='Pending'", (cid,))
-    if not cur.rowcount:
-        conn.close()
-        return jsonify({'error': 'Pending community request not found.'}), 404
-    conn.commit()
-    conn.close()
-    return jsonify({'message': 'Community approved successfully', 'id': cid, 'status': 'Approved'})
+    return jsonify({'error': 'Community approval workflow has been removed. Communities are now active immediately.'}), 404
 
 
 @app.post('/api/communities/<int:cid>/reject')
 def reject_community(cid):
-    user = get_current_user()
-    if not user or user.get('role') not in ('Authority', 'Admin'):
-        return jsonify({'error': 'Unauthorized. Only Civic Authorities can reject communities.'}), 403
-    p = db_layer.ph()
-    conn = db()
-    cur = conn.execute(f"UPDATE communities SET status='Rejected' WHERE id={p} AND status='Pending'", (cid,))
-    if not cur.rowcount:
-        conn.close()
-        return jsonify({'error': 'Pending community request not found.'}), 404
-    conn.commit()
-    conn.close()
-    return jsonify({'message': 'Community request rejected', 'id': cid, 'status': 'Rejected'})
+    return jsonify({'error': 'Community approval workflow has been removed.'}), 404
 
 
 @app.post('/api/communities/join')
@@ -742,7 +999,9 @@ def join_community():
     if not user:
         return jsonify({'error': 'Please sign in to join a community.'}), 401
 
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     try:
         cid = int(data.get('community_id'))
     except (TypeError, ValueError):
@@ -750,30 +1009,42 @@ def join_community():
 
     p = db_layer.ph()
     conn = db()
-    comm = conn.execute(f'SELECT * FROM communities WHERE id={p}', (cid,)).fetchone()
-    if not comm or comm['status'] != 'Approved':
+    comm = conn.execute(f"SELECT * FROM communities WHERE id={p} AND status NOT IN ('Rejected', 'Archived')", (cid,)).fetchone()
+    if not comm:
         conn.close()
-        return jsonify({'error': 'Only approved communities can be joined.'}), 404
+        return jsonify({'error': 'Community not found.'}), 404
+
+    del_dt = parse_scheduled_utc(comm['deletion_scheduled_at'] if 'deletion_scheduled_at' in comm.keys() else '')
+    if int(comm['member_count'] or 0) == 0 and del_dt and del_dt <= utc_now():
+        cnt_row = conn.execute(f'SELECT COUNT(DISTINCT user_id) as cnt FROM user_communities WHERE community_id={p}', (cid,)).fetchone()
+        if (cnt_row['cnt'] if cnt_row else 0) == 0:
+            archive_community_safely(conn, cid)
+            conn.commit()
+            conn.close()
+            return jsonify({'error': 'This community expired after its 24-hour grace period and has been archived.'}), 410
 
     now_iso = datetime.now().isoformat(timespec='minutes')
     conn.execute(f'INSERT INTO user_communities(user_id, community_id, joined_at) VALUES({p},{p},{p}) ON CONFLICT DO NOTHING', (user['id'], cid, now_iso))
     conn.execute(f'UPDATE users SET community_id={p} WHERE id={p}', (cid, user['id']))
 
-    # Recalculate member count
+    # Recalculate member count and cancel any scheduled deletion on rejoin.
     count_row = conn.execute(f'SELECT COUNT(DISTINCT user_id) as cnt FROM user_communities WHERE community_id={p}', (cid,)).fetchone()
     member_count = count_row['cnt'] if count_row else 0
-    conn.execute(f'UPDATE communities SET member_count={p} WHERE id={p}', (member_count, cid))
+    was_scheduled = bool((comm['deletion_scheduled_at'] or '').strip()) if 'deletion_scheduled_at' in comm.keys() else False
+    conn.execute(f"UPDATE communities SET member_count={p}, deletion_scheduled_at='', status='Approved' WHERE id={p}", (member_count, cid))
     conn.commit()
 
     user_comms = conn.execute(f'SELECT community_id FROM user_communities WHERE user_id={p}', (user['id'],)).fetchall()
     comm_ids = [c['community_id'] for c in user_comms]
     conn.close()
 
+    msg = f'Successfully joined {comm["name"]}! Scheduled deletion has been cancelled and the community is active again.' if was_scheduled else f'Successfully joined {comm["name"]}!'
     return jsonify({
-        'message': f'Successfully joined {comm["name"]}!',
+        'message': msg,
         'community_id': cid,
         'communities': comm_ids,
-        'member_count': member_count
+        'member_count': member_count,
+        'deletion_cancelled': was_scheduled,
     })
 
 
@@ -782,7 +1053,9 @@ def switch_community():
     user = get_current_user()
     if not user:
         return jsonify({'error': 'Please sign in.'}), 401
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     try:
         cid = int(data.get('community_id'))
     except (TypeError, ValueError):
@@ -793,11 +1066,11 @@ def switch_community():
     membership = conn.execute(f'''
         SELECT c.id FROM user_communities uc
         JOIN communities c ON c.id=uc.community_id
-        WHERE uc.user_id={p} AND uc.community_id={p} AND c.status='Approved'
+        WHERE uc.user_id={p} AND uc.community_id={p} AND c.status NOT IN ('Rejected', 'Archived')
     ''', (user['id'], cid)).fetchone()
     if not membership:
         conn.close()
-        return jsonify({'error': 'Join this approved community before switching to it.'}), 403
+        return jsonify({'error': 'Join this community before switching to it.'}), 403
     conn.execute(f'UPDATE users SET community_id={p} WHERE id={p}', (cid, user['id']))
     conn.commit()
     conn.close()
@@ -817,7 +1090,12 @@ def leave_community(cid):
         return jsonify({'error': 'You are not a member of this community.'}), 404
     count_row = conn.execute(f'SELECT COUNT(DISTINCT user_id) as cnt FROM user_communities WHERE community_id={p}', (cid,)).fetchone()
     member_count = count_row['cnt'] if count_row else 0
-    conn.execute(f'UPDATE communities SET member_count={p} WHERE id={p}', (member_count, cid))
+    deletion_scheduled_at = ''
+    if member_count == 0:
+        deletion_scheduled_at = (utc_now() + timedelta(hours=24)).isoformat(timespec='seconds')
+        conn.execute(f'UPDATE communities SET member_count=0, deletion_scheduled_at={p} WHERE id={p}', (deletion_scheduled_at, cid))
+    else:
+        conn.execute(f"UPDATE communities SET member_count={p}, deletion_scheduled_at='' WHERE id={p}", (member_count, cid))
     remaining = conn.execute(f'SELECT community_id FROM user_communities WHERE user_id={p} ORDER BY id ASC', (user['id'],)).fetchall()
     comm_ids = [r['community_id'] for r in remaining]
     new_active = user['community_id']
@@ -826,7 +1104,49 @@ def leave_community(cid):
         conn.execute(f'UPDATE users SET community_id={p} WHERE id={p}', (new_active, user['id']))
     conn.commit()
     conn.close()
-    return jsonify({'message': 'Left community', 'community_id': new_active, 'communities': comm_ids, 'member_count': member_count})
+    msg = (
+        'Left community. Because no members remain, it is scheduled for archival/deletion after 24 hours unless someone rejoins.'
+        if deletion_scheduled_at else 'Left community'
+    )
+    return jsonify({
+        'message': msg,
+        'community_id': new_active,
+        'communities': comm_ids,
+        'member_count': member_count,
+        'deletion_scheduled_at': deletion_scheduled_at,
+    })
+
+
+@app.delete('/api/communities/<int:cid>')
+def delete_empty_community(cid):
+    user = get_current_user()
+    if not user:
+        return jsonify({'error': 'Please sign in.'}), 401
+    p = db_layer.ph()
+    conn = db()
+    comm = conn.execute(f"SELECT * FROM communities WHERE id={p} AND status NOT IN ('Rejected', 'Archived')", (cid,)).fetchone()
+    if not comm:
+        conn.close()
+        return jsonify({'error': 'Community not found.'}), 404
+    count_row = conn.execute(f'SELECT COUNT(DISTINCT user_id) as cnt FROM user_communities WHERE community_id={p}', (cid,)).fetchone()
+    member_count = count_row['cnt'] if count_row else 0
+    if member_count > 0:
+        conn.close()
+        return jsonify({'error': 'Cannot delete a community that still has members.'}), 409
+    scheduled_dt = parse_scheduled_utc(comm['deletion_scheduled_at'] if 'deletion_scheduled_at' in comm.keys() else '')
+    if not scheduled_dt:
+        new_sched = (utc_now() + timedelta(hours=24)).isoformat(timespec='seconds')
+        conn.execute(f'UPDATE communities SET member_count=0, deletion_scheduled_at={p} WHERE id={p}', (new_sched, cid))
+        conn.commit()
+        conn.close()
+        return jsonify({'error': f'This empty community has entered its 24-hour recovery grace period until {new_sched}. Deletion is only allowed after the grace period expires.', 'deletion_scheduled_at': new_sched}), 409
+    if scheduled_dt > utc_now():
+        conn.close()
+        return jsonify({'error': f'Cannot delete during the 24-hour recovery grace period. Deletion is available after {comm["deletion_scheduled_at"]}.', 'deletion_scheduled_at': comm['deletion_scheduled_at']}), 409
+    archive_community_safely(conn, cid)
+    conn.commit()
+    conn.close()
+    return jsonify({'message': 'Empty community archived. Historical posts and initiatives preserve their original community attribution.', 'id': cid})
 
 
 # ==============================================================================
@@ -837,12 +1157,12 @@ def leave_community(cid):
 def get_discussions(cid):
     p = db_layer.ph()
     conn = db()
-    community = conn.execute(f"SELECT id FROM communities WHERE id={p} AND status='Approved'", (cid,)).fetchone()
+    community = conn.execute(f"SELECT id FROM communities WHERE id={p} AND status NOT IN ('Rejected', 'Archived')", (cid,)).fetchone()
     if not community:
         conn.close()
-        return jsonify({'error': 'Approved community not found.'}), 404
+        return jsonify({'error': 'Community not found.'}), 404
     rows = conn.execute(f'''
-        SELECT d.*, u.name as user_name, u.role as user_role,
+        SELECT d.*, u.name as user_name, 'Resident' as user_role,
                (SELECT COUNT(*) FROM discussion_replies r WHERE r.discussion_id = d.id) as reply_count
         FROM community_discussions d
         JOIN users u ON d.user_id = u.id
@@ -869,19 +1189,23 @@ def create_discussion(cid):
     user = get_current_user()
     if not user:
         return jsonify({'error': 'Please sign in to start a discussion.'}), 401
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     topic = str(data.get('topic', '')).strip()
     content = str(data.get('content', '')).strip()
 
     if not topic or not content:
         return jsonify({'error': 'Topic title and discussion content are required.'}), 400
+    if len(topic) > 200 or len(content) > 5000:
+        return jsonify({'error': 'Discussion topic must be at most 200 characters and content at most 5,000 characters.'}), 400
 
     p = db_layer.ph()
     conn = db()
-    community = conn.execute(f'SELECT status FROM communities WHERE id={p}', (cid,)).fetchone()
-    if not community or community['status'] != 'Approved':
+    community = conn.execute(f"SELECT * FROM communities WHERE id={p} AND status NOT IN ('Rejected', 'Archived')", (cid,)).fetchone()
+    if not is_community_active_for_writes(community):
         conn.close()
-        return jsonify({'error': 'Approved community not found.'}), 404
+        return jsonify({'error': 'This community is not active for new discussions.'}), 409
     if not is_community_member(conn, user['id'], cid):
         conn.close()
         return jsonify({'error': 'Join this community before starting a discussion.'}), 403
@@ -900,11 +1224,15 @@ def add_discussion_reply(did):
     user = get_current_user()
     if not user:
         return jsonify({'error': 'Please sign in to reply.'}), 401
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     content = str(data.get('content', '')).strip()
 
     if not content:
         return jsonify({'error': 'Reply cannot be empty.'}), 400
+    if len(content) > 2000:
+        return jsonify({'error': 'Reply must be at most 2,000 characters.'}), 400
 
     p = db_layer.ph()
     conn = db()
@@ -973,9 +1301,9 @@ def delete_discussion(did):
     if not disc:
         conn.close()
         return jsonify({'error': 'Discussion not found'}), 404
-    if disc['user_id'] != user['id'] and user.get('role') not in ('Representative', 'Authority', 'Admin'):
+    if disc['user_id'] != user['id']:
         conn.close()
-        return jsonify({'error': 'Unauthorized to delete this discussion.'}), 403
+        return jsonify({'error': 'Only the author can delete this discussion.'}), 403
     conn.execute(f'DELETE FROM discussion_replies WHERE discussion_id={p}', (did,))
     conn.execute(f'DELETE FROM discussion_upvotes WHERE discussion_id={p}', (did,))
     conn.execute(f'DELETE FROM community_discussions WHERE id={p}', (did,))
@@ -991,37 +1319,83 @@ def delete_discussion(did):
 @app.get('/api/posts')
 def get_posts():
     p = db_layer.ph()
-    post_type = request.args.get('type')
+    post_type = (request.args.get('type') or '').strip().upper()
+    scope = (request.args.get('scope') or 'following').strip().lower()
+    category = (request.args.get('category') or '').strip()
+    status_filter = (request.args.get('status') or '').strip()
+    search_q = (request.args.get('query') or request.args.get('city') or '').strip().lower()
+    sort_by = (request.args.get('sort') or 'newest').strip().lower()
     try:
         community_id = parse_optional_int_arg('community_id')
-    except ValueError:
-        return jsonify({'error': 'Invalid community_id parameter.'}), 400
-    conn = db()
+        q_lat, q_lng = parse_optional_coords(request.args.get('lat'), request.args.get('lng'))
+    except ValueError as err:
+        return jsonify({'error': str(err)}), 400
+    radius_raw = (request.args.get('radius_km') or '').strip()
+    radius_km = None
+    if radius_raw:
+        try:
+            radius_km = float(radius_raw)
+            if not (math.isfinite(radius_km) and radius_km > 0):
+                raise ValueError()
+        except ValueError:
+            return jsonify({'error': 'Invalid radius_km parameter.'}), 400
 
-    query = 'SELECT p.*, c.name as community_name FROM posts p JOIN communities c ON p.community_id = c.id WHERE 1=1'
+    conn = db()
+    query = f"SELECT p.*, {POST_COMM_NAME_SQL} FROM posts p LEFT JOIN communities c ON p.community_id = c.id WHERE 1=1"
     params = []
 
     if post_type and post_type != 'ALL':
         query += f' AND p.type={p}'
-        params.append(post_type.upper())
+        params.append(post_type)
+
+    if category and category.upper() != 'ALL':
+        query += f' AND p.category={p}'
+        params.append(category)
+
+    if status_filter and status_filter.upper() != 'ALL':
+        query += f' AND p.status={p}'
+        params.append(status_filter)
 
     if community_id is not None:
         query += f' AND p.community_id={p}'
         params.append(community_id)
+    elif scope == 'public':
+        query += ' AND p.community_id IS NULL'
+    elif scope == 'all':
+        query += " AND (p.community_id IS NULL OR c.status != 'Rejected')"
     else:
         user = get_current_user()
-        if user and user.get('role') not in ('Authority', 'Admin') and user_has_any_community(conn, user['id']):
-            query += f' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
+        if user and user_has_any_community(conn, user['id']):
+            query += f' AND (p.community_id IS NULL OR p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p}))'
             params.append(user['id'])
-        elif not user or (user.get('role') not in ('Authority', 'Admin')):
-            query += " AND c.status='Approved'"
+        else:
+            query += " AND (p.community_id IS NULL OR c.status != 'Rejected')"
 
     query += ' ORDER BY p.id DESC'
     rows = conn.execute(query, params).fetchall()
-    conn.close()
 
     current_user = get_current_user()
-    results = [sanitize_post_privacy(calculate_priority_and_sla(dict(r)), current_user) for r in rows]
+    results = []
+    for r in rows:
+        item = sanitize_post_privacy(calculate_priority_and_sla(dict(r)), current_user, conn=conn)
+        if search_q:
+            haystack = ' '.join(str(item.get(k) or '') for k in ('title', 'description', 'public_location', 'location', 'locality', 'city', 'community_name')).lower()
+            if search_q not in haystack:
+                continue
+        if q_lat is not None and q_lng is not None and is_valid_coord_pair(item.get('lat'), item.get('lng')):
+            item['distance_km'] = round(haversine_km(q_lat, q_lng, float(item['lat']), float(item['lng'])), 2)
+        else:
+            item['distance_km'] = None
+        if radius_km is not None and (item['distance_km'] is None or item['distance_km'] > radius_km):
+            continue
+        results.append(item)
+    conn.close()
+
+    if sort_by == 'closest' and q_lat is not None and q_lng is not None:
+        results.sort(key=lambda item: (item['distance_km'] is None, item['distance_km'] if item['distance_km'] is not None else 0, -item['id']))
+    elif sort_by == 'most_supported':
+        results.sort(key=lambda item: (-int(item.get('support_count') or 0), -item['id']))
+
     return jsonify(results)
 
 
@@ -1029,13 +1403,16 @@ def get_posts():
 def get_single_post(tracking_id):
     p = db_layer.ph()
     conn = db()
-    row = conn.execute(f'SELECT * FROM posts WHERE tracking_id={p}', (tracking_id.upper(),)).fetchone()
+    row = conn.execute(
+        f"SELECT p.*, {POST_COMM_NAME_SQL} FROM posts p LEFT JOIN communities c ON p.community_id = c.id WHERE p.tracking_id={p}",
+        (tracking_id.upper(),),
+    ).fetchone()
     if not row:
         conn.close()
         return jsonify({'error': 'Post not found'}), 404
 
     current_user = get_current_user()
-    data = sanitize_post_privacy(calculate_priority_and_sla(dict(row)), current_user)
+    data = sanitize_post_privacy(calculate_priority_and_sla(dict(row)), current_user, conn=conn)
 
     # Activity history audit stream
     act_rows = conn.execute(f'SELECT * FROM complaint_activities WHERE tracking_id={p} ORDER BY id ASC', (tracking_id.upper(),)).fetchall()
@@ -1058,21 +1435,29 @@ def create_post():
     author_name = user['name']
     author_id = user['id']
 
-    data = request.get_json(force=True)
-    post_type = data.get('type', 'ISSUE').upper()
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
+    post_type = str(data.get('type', 'ISSUE')).upper()
     title = str(data.get('title', '')).strip()
     description = str(data.get('description', '')).strip()
     category = str(data.get('category', 'General')).strip()
     public_location = str(data.get('public_location') or data.get('location', '')).strip()
     exact_location = str(data.get('exact_location', '')).strip()
-    locality = str(data.get('locality', 'Sector 12')).strip()
-    city = str(data.get('city', 'Noida')).strip()
+    locality = str(data.get('locality', '')).strip()
+    city = str(data.get('city', '')).strip()
     try:
-        lat = float(data.get('lat', 28.5355))
-        lng = float(data.get('lng', 77.3910))
-        community_id = int(data.get('community_id', user.get('community_id', 1)))
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Invalid community or map coordinates.'}), 400
+        lat, lng = parse_optional_coords(data.get('lat'), data.get('lng'))
+    except ValueError as err:
+        return jsonify({'error': str(err)}), 400
+    raw_cid = data.get('community_id')
+    if raw_cid in (None, '', 0, '0'):
+        community_id = None
+    else:
+        try:
+            community_id = int(raw_cid)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Invalid community.'}), 400
     try:
         before_image = validate_image_ref(data.get('before_image', ''))
     except ValueError as err:
@@ -1087,19 +1472,20 @@ def create_post():
         return jsonify({'error': 'Submitted civic text exceeds the allowed length.'}), 400
 
     if not public_location:
-        public_location = f"{locality}, {city}"
+        public_location = ', '.join([x for x in (locality, city) if x])
 
     tracking_id = 'SCP-' + str(uuid.uuid4().int)[-6:]
     now_iso = datetime.now().isoformat(timespec='minutes')
-    initial_status = 'Needs Review' if post_type == 'ISSUE' else ('Under Review' if post_type == 'PROPOSAL' else 'Published')
+    initial_status = 'Open' if post_type == 'ISSUE' else 'Proposed'
     target_days = CATEGORY_SLA_DAYS.get(category, DEFAULT_SLA_DAYS)
 
     p = db_layer.ph()
     conn = db()
-    community = conn.execute(f'SELECT status FROM communities WHERE id={p}', (community_id,)).fetchone()
-    if not community or community['status'] != 'Approved' or not is_community_member(conn, user['id'], community_id):
-        conn.close()
-        return jsonify({'error': 'Join an approved community before posting there.'}), 403
+    if community_id is not None:
+        community = conn.execute(f"SELECT * FROM communities WHERE id={p} AND status NOT IN ('Rejected', 'Archived')", (community_id,)).fetchone()
+        if not is_community_active_for_writes(community) or not is_community_member(conn, user['id'], community_id):
+            conn.close()
+            return jsonify({'error': 'Join an active community before posting inside it, or select General Public.'}), 403
     new_id = db_layer.insert_returning_id(conn, f'''
         INSERT INTO posts(tracking_id, type, title, description, category, locality, city, location, public_location, exact_location, lat, lng, community_id, author_id, author_name, status, support_count, permission_status, before_image, created_at, target_days)
         VALUES({p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},1,'None',{p},{p},{p}) RETURNING id
@@ -1120,102 +1506,7 @@ def create_post():
 
 @app.put('/api/posts/<tracking_id>')
 def update_post(tracking_id):
-    user = get_current_user()
-    if not user:
-        return jsonify({'error': 'Authentication required.'}), 401
-
-    data = request.get_json(force=True)
-    status = data.get('status')
-    after_image = data.get('after_image')
-    permission_status = data.get('permission_status')
-
-    p = db_layer.ph()
-    conn = db()
-    cur_row = conn.execute(f'SELECT * FROM posts WHERE tracking_id={p}', (tracking_id.upper(),)).fetchone()
-    if not cur_row:
-        conn.close()
-        return jsonify({'error': 'Post not found'}), 404
-
-    old_status = cur_row['status']
-    new_status = status if status else old_status
-    if after_image is not None:
-        try:
-            new_after = validate_image_ref(after_image)
-        except ValueError as err:
-            return jsonify({'error': str(err)}), 400
-    else:
-        new_after = cur_row['after_image']
-    new_perm = permission_status if permission_status else cur_row['permission_status']
-
-    if new_status == 'Resolved' and not str(new_after or '').strip():
-        conn.close()
-        return jsonify({'error': 'Resolution proof is required before marking an issue resolved.'}), 400
-
-    role = user.get('role')
-    if role not in ('Representative', 'Authority'):
-        conn.close()
-        return jsonify({'error': 'Only representatives or civic authorities can review civic posts.'}), 403
-
-    if role == 'Representative':
-        if not is_community_representative(conn, user, cur_row['community_id']):
-            conn.close()
-            return jsonify({'error': 'You do not represent this community.'}), 403
-        allowed_statuses = {
-            'ISSUE': ('Needs Review', 'Forwarded to Authority'),
-            'PROPOSAL': ('Under Review', 'Community Review', 'Permission Requested')
-        }
-        if new_status not in allowed_statuses.get(cur_row['type'], ()):
-            conn.close()
-            return jsonify({'error': 'Representatives can review and forward items, but cannot grant civic approval.'}), 403
-        if cur_row['type'] == 'PROPOSAL' and new_status == 'Permission Requested':
-            new_perm = 'Requested'
-    else:
-        allowed_statuses = {
-            'ISSUE': ('Forwarded to Authority', 'Assigned', 'In Progress', 'Resolved'),
-            'PROPOSAL': ('Permission Requested', 'Approved', 'Rejected')
-        }
-        if new_status not in allowed_statuses.get(cur_row['type'], ()):
-            conn.close()
-            return jsonify({'error': 'Invalid authority status transition.'}), 400
-        if cur_row['type'] == 'PROPOSAL':
-            if cur_row['permission_status'] != 'Requested' and new_status in ('Approved', 'Rejected'):
-                conn.close()
-                return jsonify({'error': 'Permission must be requested before an authority decision.'}), 409
-            if new_status == 'Approved':
-                new_perm = 'Approved'
-            elif new_status == 'Rejected':
-                new_perm = 'Rejected'
-
-    v_stat = cur_row['verification_status']
-    if new_status == 'Resolved' and v_stat != 'Verified':
-        v_stat = 'Pending'
-    elif new_status == 'Closed':
-        v_stat = 'Verified'
-
-    conn.execute(f'''
-        UPDATE posts SET status={p}, after_image={p}, permission_status={p}, verification_status={p} WHERE tracking_id={p}
-    ''', (new_status, new_after, new_perm, v_stat, tracking_id.upper()))
-
-    now_iso = datetime.now().isoformat(timespec='minutes')
-    if new_status != old_status:
-        if new_status == 'Forwarded to Authority':
-            log_activity(conn, tracking_id, 'Forwarded to Authority', f'Representative {user["name"]} verified and forwarded ticket to Municipal Authority.', now_iso)
-        elif new_status == 'Assigned':
-            log_activity(conn, tracking_id, 'Assigned to Department', f"{cur_row['category']} Department assigned field inspection team.", now_iso)
-        elif new_status == 'In Progress':
-            log_activity(conn, tracking_id, 'Work Started', 'Municipal field crew deployed on-site for repair.', now_iso)
-        elif new_status == 'Resolved':
-            log_activity(conn, tracking_id, 'Marked as Resolved', f'Marked as resolved by authority {user["name"]}.', now_iso)
-        elif new_status == 'Approved':
-            log_activity(conn, tracking_id, 'Proposal Approved', f'Community proposal approved by {user["name"]}.', now_iso)
-
-    if after_image and after_image != cur_row['after_image']:
-        log_activity(conn, tracking_id, 'Resolution Proof Added', 'Field inspector uploaded photographic evidence of completed repair.', now_iso)
-
-    conn.commit()
-    updated = conn.execute(f'SELECT * FROM posts WHERE tracking_id={p}', (tracking_id.upper(),)).fetchone()
-    conn.close()
-    return jsonify(calculate_priority_and_sla(dict(updated)))
+    return jsonify({'error': 'Authority and Representative triage workflow is not available.'}), 404
 
 
 @app.post('/api/posts/<tracking_id>/support')
@@ -1233,7 +1524,7 @@ def support_post(tracking_id):
     if not row:
         conn.close()
         return jsonify({'error': 'Post not found'}), 404
-    if not is_community_member(conn, user_id, row['community_id']):
+    if row['community_id'] is not None and not is_community_member(conn, user_id, row['community_id']):
         conn.close()
         return jsonify({'error': 'Join this community before supporting its civic posts.'}), 403
 
@@ -1265,7 +1556,9 @@ def verify_post(tracking_id):
     if not user:
         return jsonify({'error': 'Authentication required. Please sign in to verify resolution.'}), 401
 
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     verification = data.get('verification')  # 'resolved' or 'still_exists'
 
     if verification not in ('resolved', 'still_exists'):
@@ -1303,97 +1596,101 @@ def verify_post(tracking_id):
 
 @app.post('/api/posts/<tracking_id>/schedule-initiative')
 def schedule_initiative_from_proposal(tracking_id):
-    user = get_current_user()
-    if not user or user.get('role') not in ('Representative', 'Authority'):
-        return jsonify({'error': 'Only Representatives or Authorities can schedule initiatives.'}), 403
-    
-    data = request.get_json(force=True) if request.is_json else {}
-    p = db_layer.ph()
-    conn = db()
-    post = conn.execute(f'SELECT * FROM posts WHERE tracking_id={p}', (tracking_id.upper(),)).fetchone()
-    if not post:
-        conn.close()
-        return jsonify({'error': 'Proposal not found'}), 404
-    if post['type'] != 'PROPOSAL':
-        conn.close()
-        return jsonify({'error': 'Only approved proposals can become initiatives.'}), 400
-    if post['status'] != 'Approved' or post['permission_status'] != 'Approved':
-        conn.close()
-        return jsonify({'error': 'The proposal requires representative review and authority permission before scheduling.'}), 409
-    if user.get('role') == 'Representative' and not is_community_representative(conn, user, post['community_id']):
-        conn.close()
-        return jsonify({'error': 'You do not represent this community.'}), 403
-    existing = conn.execute(f'SELECT id FROM initiatives WHERE post_id={p}', (post['id'],)).fetchone()
-    if existing:
-        conn.close()
-        return jsonify({'error': 'This proposal is already scheduled.', 'initiative_id': existing['id']}), 409
-    
-    date_time = data.get('date_time') or 'Upcoming Weekend • 8:00 AM'
-    try:
-        volunteers_needed = int(data.get('volunteers_needed', 20))
-    except (TypeError, ValueError):
-        conn.close()
-        return jsonify({'error': 'Volunteers needed must be a positive number.'}), 400
-    if volunteers_needed < 1:
-        conn.close()
-        return jsonify({'error': 'Volunteers needed must be a positive number.'}), 400
-    image_url = data.get('image_url') or 'https://images.unsplash.com/photo-1542601906990-b4d3fb778b09?w=600&auto=format&fit=crop'
-    now_iso = datetime.now().isoformat(timespec='minutes')
-
-    # Insert scheduled initiative
-    conn.execute(f'''
-        INSERT INTO initiatives(post_id, community_id, title, description, category, locality, city, location, lat, lng, date_time, volunteers_needed, volunteers_joined, status, image_url, created_at)
-        VALUES({p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},0,'Scheduled',{p},{p})
-    ''', (post['id'], post['community_id'], post['title'], post['description'], post['category'], post['locality'], post['city'], post['location'], post['lat'], post['lng'], date_time, volunteers_needed, image_url, now_iso))
-    
-    log_activity(conn, tracking_id.upper(), 'Initiative Scheduled', f'Representative {user["name"]} approved proposal and scheduled community initiative.', now_iso)
-    conn.commit()
-    conn.close()
-    return jsonify({'message': 'Proposal approved and scheduled as community initiative!'})
+    return jsonify({'error': 'Direct initiative creation is now available to all residents via POST /api/initiatives.'}), 404
 
 
 # ==============================================================================
-# Community Initiatives & Volunteering API
+# Society-Wide Civic Initiatives & Volunteering API
 # ==============================================================================
 
 @app.get('/api/initiatives')
 def list_initiatives():
     p = db_layer.ph()
+    category = (request.args.get('category') or '').strip()
+    search_q = (request.args.get('query') or request.args.get('city') or '').strip().lower()
+    sort_by = (request.args.get('sort') or 'newest').strip().lower()
     try:
         community_id = parse_optional_int_arg('community_id')
-    except ValueError:
-        return jsonify({'error': 'Invalid community_id parameter.'}), 400
-    conn = db()
+        q_lat, q_lng = parse_optional_coords(request.args.get('lat'), request.args.get('lng'))
+    except ValueError as err:
+        return jsonify({'error': str(err)}), 400
+    radius_raw = (request.args.get('radius_km') or '').strip()
+    radius_km = None
+    if radius_raw:
+        try:
+            radius_km = float(radius_raw)
+            if not (math.isfinite(radius_km) and radius_km > 0):
+                raise ValueError()
+        except ValueError:
+            return jsonify({'error': 'Invalid radius_km parameter.'}), 400
 
-    query = 'SELECT i.*, c.name as community_name FROM initiatives i JOIN communities c ON i.community_id = c.id WHERE 1=1'
+    conn = db()
+    # Initiatives are society-wide by default: never restricted to the user's followed communities.
+    query = f"SELECT i.*, {INIT_COMM_NAME_SQL} FROM initiatives i LEFT JOIN communities c ON i.community_id = c.id WHERE 1=1"
     params = []
 
     if community_id is not None:
         query += f' AND i.community_id={p}'
         params.append(community_id)
-    else:
-        user = get_current_user()
-        if user and user.get('role') not in ('Authority', 'Admin') and user_has_any_community(conn, user['id']):
-            query += f' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
-            params.append(user['id'])
-        elif not user or (user.get('role') not in ('Authority', 'Admin')):
-            query += " AND c.status='Approved'"
+
+    if category and category.upper() != 'ALL':
+        query += f' AND i.category={p}'
+        params.append(category)
 
     query += ' ORDER BY i.id DESC'
     rows = conn.execute(query, params).fetchall()
     conn.close()
-    return jsonify([dict(r) for r in rows])
+
+    results = []
+    for r in rows:
+        item = dict(r)
+        if search_q:
+            haystack = ' '.join(str(item.get(k) or '') for k in ('title', 'description', 'location', 'locality', 'city', 'community_name', 'category')).lower()
+            if search_q not in haystack:
+                continue
+        if q_lat is not None and q_lng is not None and is_valid_coord_pair(item.get('lat'), item.get('lng')):
+            item['distance_km'] = round(haversine_km(q_lat, q_lng, float(item['lat']), float(item['lng'])), 2)
+        else:
+            item['distance_km'] = None
+        if radius_km is not None and (item['distance_km'] is None or item['distance_km'] > radius_km):
+            continue
+        results.append(item)
+
+    if sort_by == 'closest' and q_lat is not None and q_lng is not None:
+        results.sort(key=lambda item: (item['distance_km'] is None, item['distance_km'] if item['distance_km'] is not None else 0, -item['id']))
+
+    return jsonify(results)
 
 
 @app.post('/api/initiatives')
 def create_initiative():
     user = get_current_user()
-    if not user or user.get('role') not in ('Representative', 'Authority'):
-        return jsonify({'error': 'Only Community Representatives or Authorities can schedule initiatives.'}), 403
+    if not user:
+        return jsonify({'error': 'Please sign in to create a civic initiative.'}), 401
 
-    data = request.get_json(force=True)
-    tracking_id = str(data.get('tracking_id', '')).strip().upper()
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
+    title = str(data.get('title', '')).strip()
+    description = str(data.get('description', '')).strip()
+    category = str(data.get('category', 'General')).strip() or 'General'
+    location = str(data.get('location') or data.get('public_location', '')).strip()
+    locality = str(data.get('locality', '')).strip()
+    city = str(data.get('city', '')).strip()
     date_time = str(data.get('date_time', '')).strip()
+    tracking_id = str(data.get('tracking_id', '')).strip().upper()
+    raw_cid = data.get('community_id')
+    if raw_cid in (None, '', 0, '0'):
+        community_id = None
+    else:
+        try:
+            community_id = int(raw_cid)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Invalid community.'}), 400
+    try:
+        lat, lng = parse_optional_coords(data.get('lat'), data.get('lng'))
+    except ValueError as err:
+        return jsonify({'error': str(err)}), 400
     try:
         volunteers_needed = int(data.get('volunteers_needed', 10))
     except (TypeError, ValueError):
@@ -1403,35 +1700,54 @@ def create_initiative():
     except ValueError as err:
         return jsonify({'error': str(err)}), 400
 
-    if not tracking_id or not date_time or volunteers_needed < 1:
-        return jsonify({'error': 'An approved proposal, date/time, and volunteer target are required.'}), 400
+    if not date_time or volunteers_needed < 1:
+        return jsonify({'error': 'Date/time and a positive volunteer target are required.'}), 400
 
     p = db_layer.ph()
     now_iso = datetime.now().isoformat(timespec='minutes')
     conn = db()
-    post = conn.execute(f'''
-        SELECT * FROM posts
-        WHERE tracking_id={p} AND type='PROPOSAL' AND status='Approved' AND permission_status='Approved'
-    ''', (tracking_id,)).fetchone()
-    if not post:
+    post_id = None
+    if tracking_id:
+        post = conn.execute(f'SELECT * FROM posts WHERE tracking_id={p}', (tracking_id,)).fetchone()
+        if post:
+            if post['community_id'] is not None and not is_community_member(conn, user['id'], post['community_id']):
+                conn.close()
+                return jsonify({'error': 'Join that community before linking an initiative to its post.'}), 403
+            post_id = post['id']
+            if not title:
+                title = post['title']
+            if not description:
+                description = post['description']
+            if not location:
+                location = post['public_location'] or post['location']
+            if not locality:
+                locality = post['locality'] or ''
+            if not city:
+                city = post['city'] or ''
+            if community_id is None:
+                community_id = post['community_id']
+            if lat is None and lng is None and is_valid_coord_pair(post['lat'], post['lng']):
+                lat, lng = float(post['lat']), float(post['lng'])
+
+    if not title or not description or not location:
         conn.close()
-        return jsonify({'error': 'Approved proposal with civic permission not found.'}), 409
-    if user.get('role') == 'Representative' and not is_community_representative(conn, user, post['community_id']):
-        conn.close()
-        return jsonify({'error': 'You do not represent this community.'}), 403
-    existing = conn.execute(f'SELECT id FROM initiatives WHERE post_id={p}', (post['id'],)).fetchone()
-    if existing:
-        conn.close()
-        return jsonify({'error': 'This proposal is already scheduled.', 'initiative_id': existing['id']}), 409
+        return jsonify({'error': 'Title, description, and location are required.'}), 400
+    if community_id is not None:
+        comm = conn.execute(f"SELECT * FROM communities WHERE id={p} AND status NOT IN ('Rejected', 'Archived')", (community_id,)).fetchone()
+        if not is_community_active_for_writes(comm):
+            conn.close()
+            return jsonify({'error': 'Selected community is not active.'}), 404
+
     init_id = db_layer.insert_returning_id(conn, f'''
         INSERT INTO initiatives(post_id, community_id, title, description, category, locality, city, location, lat, lng, date_time, volunteers_needed, volunteers_joined, status, image_url, created_at)
         VALUES({p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},{p},0,'Scheduled',{p},{p}) RETURNING id
-    ''', (post['id'], post['community_id'], post['title'], post['description'], post['category'], post['locality'], post['city'], post['public_location'] or post['location'], post['lat'], post['lng'], date_time, volunteers_needed, image_url, now_iso))
+    ''', (post_id, community_id, title, description, category, locality, city, location, lat, lng, date_time, volunteers_needed, image_url, now_iso))
 
-    log_activity(conn, tracking_id, 'Initiative Scheduled', f'{user["name"]} scheduled the approved proposal as a community initiative.', now_iso)
+    if tracking_id and post_id:
+        log_activity(conn, tracking_id, 'Initiative Scheduled', f'{user["name"]} organized a society-wide civic initiative.', now_iso)
     conn.commit()
     conn.close()
-    return jsonify({'message': 'Initiative scheduled successfully', 'id': init_id}), 201
+    return jsonify({'message': 'Initiative created and published society-wide.', 'id': init_id}), 201
 
 
 @app.post('/api/initiatives/<int:init_id>/join')
@@ -1452,15 +1768,11 @@ def join_initiative(init_id):
     if row['volunteers_joined'] >= row['volunteers_needed']:
         conn.close()
         return jsonify({'error': 'This initiative has reached its volunteer target.'}), 409
-    community = conn.execute(f'SELECT status FROM communities WHERE id={p}', (row['community_id'],)).fetchone()
-    if not community or community['status'] != 'Approved' or not is_community_member(conn, user['id'], row['community_id']):
-        conn.close()
-        return jsonify({'error': 'Join this approved community before volunteering.'}), 403
 
     now_iso = datetime.now().isoformat(timespec='minutes')
     try:
         conn.execute(f'INSERT INTO initiative_volunteers(initiative_id, user_id, hours_logged, joined_at) VALUES({p},{p},{p},{p})',
-                     (init_id, user['id'], 3.0, now_iso))
+                     (init_id, user['id'], 0.0, now_iso))
         conn.execute(f'UPDATE initiatives SET volunteers_joined = volunteers_joined + 1 WHERE id={p}', (init_id,))
         conn.commit()
     except db_layer.get_integrity_error_types():
@@ -1475,30 +1787,7 @@ def join_initiative(init_id):
 
 @app.put('/api/initiatives/<int:init_id>/complete')
 def complete_initiative(init_id):
-    user = get_current_user()
-    if not user or user.get('role') not in ('Representative', 'Authority'):
-        return jsonify({'error': 'Unauthorized'}), 403
-
-    data = request.get_json(force=True)
-    try:
-        completion_proof = validate_image_ref(data.get('completion_proof', ''))
-    except ValueError as err:
-        return jsonify({'error': str(err)}), 400
-
-    p = db_layer.ph()
-    conn = db()
-    initiative = conn.execute(f'SELECT community_id FROM initiatives WHERE id={p}', (init_id,)).fetchone()
-    if not initiative:
-        conn.close()
-        return jsonify({'error': 'Initiative not found.'}), 404
-    if user.get('role') == 'Representative' and not is_community_representative(conn, user, initiative['community_id']):
-        conn.close()
-        return jsonify({'error': 'You do not represent this community.'}), 403
-    conn.execute(f"UPDATE initiatives SET status='Completed', completion_proof={p} WHERE id={p}", (completion_proof, init_id))
-    conn.commit()
-    updated = conn.execute(f'SELECT * FROM initiatives WHERE id={p}', (init_id,)).fetchone()
-    conn.close()
-    return jsonify(dict(updated))
+    return jsonify({'error': 'Initiative completion triage is not active in the simplified workflow.'}), 404
 
 
 # ==============================================================================
@@ -1520,11 +1809,15 @@ def add_comment(post_id):
     if not user:
         return jsonify({'error': 'Authentication required. Please sign in to comment.'}), 401
 
-    data = request.get_json(force=True)
+    data, err_resp = parse_json_object()
+    if err_resp:
+        return err_resp
     content = str(data.get('content', '')).strip()
 
     if not content:
         return jsonify({'error': 'Comment content cannot be empty.'}), 400
+    if len(content) > 2000:
+        return jsonify({'error': 'Comment must be at most 2,000 characters.'}), 400
 
     user_name = user['name']
     user_role = user['role']
@@ -1537,7 +1830,7 @@ def add_comment(post_id):
     if not post:
         conn.close()
         return jsonify({'error': 'Post not found.'}), 404
-    if not is_community_member(conn, user_id, post['community_id']):
+    if post['community_id'] is not None and not is_community_member(conn, user_id, post['community_id']):
         conn.close()
         return jsonify({'error': 'Join this community before commenting.'}), 403
     new_id = db_layer.insert_returning_id(conn, f'''
@@ -1563,41 +1856,44 @@ def add_comment(post_id):
 
 @app.get('/api/map-items')
 def get_map_items():
-    """Aggregates all geo-located civic issues, scheduled initiatives, and approved communities for the interactive map."""
+    """Aggregates geo-located civic issues, society-wide initiatives, and active communities for the interactive map."""
     query_str = (request.args.get('query') or '').strip().lower()
+    scope = (request.args.get('scope') or 'all').strip().lower()
 
     p = db_layer.ph()
     conn = db()
     user = get_current_user()
-    posts_query = 'SELECT p.*, c.name as community_name FROM posts p JOIN communities c ON c.id=p.community_id WHERE 1=1'
-    inits_query = "SELECT i.*, c.name as community_name FROM initiatives i JOIN communities c ON c.id=i.community_id WHERE i.status IN ('Scheduled', 'Ongoing')"
-    params = []
+    posts_query = f"SELECT p.*, {POST_COMM_NAME_SQL} FROM posts p LEFT JOIN communities c ON c.id=p.community_id WHERE 1=1"
+    inits_query = f"SELECT i.*, {INIT_COMM_NAME_SQL} FROM initiatives i LEFT JOIN communities c ON c.id=i.community_id WHERE i.status IN ('Scheduled', 'Ongoing')"
+    posts_params = []
 
-    if user and user.get('role') not in ('Authority', 'Admin') and user_has_any_community(conn, user['id']):
-        posts_query += f' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
-        inits_query += f' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
-        params.append(user['id'])
-    elif not user or (user.get('role') not in ('Authority', 'Admin')):
-        posts_query += " AND c.status='Approved'"
-        inits_query += " AND c.status='Approved'"
+    if scope == 'public':
+        posts_query += ' AND p.community_id IS NULL'
+    elif scope == 'following' and user and user_has_any_community(conn, user['id']):
+        posts_query += f' AND (p.community_id IS NULL OR p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p}))'
+        posts_params.append(user['id'])
+    else:
+        posts_query += " AND (p.community_id IS NULL OR c.status != 'Rejected')"
 
-    posts = conn.execute(posts_query + ' ORDER BY p.id DESC', params).fetchall()
-    initiatives = conn.execute(inits_query + ' ORDER BY i.id DESC', params).fetchall()
-    communities = conn.execute("SELECT * FROM communities WHERE status='Approved' ORDER BY id ASC").fetchall()
+    posts = conn.execute(posts_query + ' ORDER BY p.id DESC', posts_params).fetchall()
+    # Initiatives remain society-wide on the map.
+    initiatives = conn.execute(inits_query + ' ORDER BY i.id DESC').fetchall()
+    communities = conn.execute("SELECT * FROM communities WHERE status NOT IN ('Rejected', 'Archived') AND (deletion_scheduled_at IS NULL OR deletion_scheduled_at='') ORDER BY id ASC").fetchall()
     user_id = user['id'] if user else None
 
     joined_initiatives = set()
     if user_id:
         joined_rows = conn.execute(f'SELECT initiative_id FROM initiative_volunteers WHERE user_id={p}', (user_id,)).fetchall()
         joined_initiatives = set([r['initiative_id'] for r in joined_rows])
-        
+
     conn.close()
 
     items = []
 
-
-    # 1. Approved Communities (Navy pins)
+    # 1. Active Communities (Navy pins) — skip invalid/missing coordinates
     for c in communities:
+        if not is_valid_coord_pair(c['lat'], c['lng']):
+            continue
         if query_str:
             match = (query_str in (c['name'] or '').lower() or
                      query_str in (c['locality'] or '').lower() or
@@ -1614,20 +1910,23 @@ def get_map_items():
             'location': f"{c['locality']}, {c['city']}",
             'locality': c['locality'],
             'city': c['city'],
-            'lat': c['lat'],
-            'lng': c['lng'],
+            'lat': round(float(c['lat']), 3),
+            'lng': round(float(c['lng']), 3),
             'member_count': c['member_count'],
-            'status': 'Approved',
-            'pin_color': '#1e3a8a'  # Navy
+            'status': 'Active',
+            'pin_color': '#1e3a8a'
         })
 
-    # 2. Scheduled Initiatives (Green pins)
+    # 2. Scheduled Initiatives (Green pins) — society-wide, skip invalid/missing coordinates
     for init in initiatives:
+        if not is_valid_coord_pair(init['lat'], init['lng']):
+            continue
         if query_str:
             match = (query_str in (init['title'] or '').lower() or
                      query_str in (init['location'] or '').lower() or
-                     query_str in (init['locality'] if 'locality' in init.keys() else '').lower() or
-                     query_str in (init['city'] if 'city' in init.keys() else '').lower())
+                     query_str in (init['locality'] or '').lower() or
+                     query_str in (init['city'] or '').lower() or
+                     query_str in (init['community_name'] or '').lower())
             if not match:
                 continue
 
@@ -1637,52 +1936,59 @@ def get_map_items():
             'type': 'INITIATIVE',
             'title': init['title'],
             'category': init['category'],
+            'community_name': init['community_name'],
             'location': init['location'],
-            'locality': init['locality'] if 'locality' in init.keys() else 'Sector 12',
-            'city': init['city'] if 'city' in init.keys() else 'Noida',
-            'lat': init['lat'],
-            'lng': init['lng'],
+            'locality': init['locality'] or '',
+            'city': init['city'] or '',
+            'lat': round(float(init['lat']), 3),
+            'lng': round(float(init['lng']), 3),
             'date_time': init['date_time'],
             'volunteers_joined': init['volunteers_joined'],
             'volunteers_needed': init['volunteers_needed'],
             'status': init['status'],
             'community_id': init['community_id'],
             'image_url': init['image_url'],
-            'pin_color': '#10b981',  # Green
+            'pin_color': '#10b981',
             'user_joined': init['id'] in joined_initiatives
         })
 
     # 3. Issues (Red pins)
-    for p in posts:
-        pub_loc = (p['public_location'] if 'public_location' in p.keys() and p['public_location'] else p['location']) or f"{p['locality']}, {p['city']}"
+    for post in posts:
+        pub_loc = (post['public_location'] if 'public_location' in post.keys() and post['public_location'] else post['location']) or ', '.join([x for x in (post['locality'], post['city']) if x])
         if query_str:
-            match = (query_str in (p['title'] or '').lower() or
+            match = (query_str in (post['title'] or '').lower() or
                      query_str in (pub_loc).lower() or
-                     query_str in (p['locality'] if 'locality' in p.keys() else '').lower() or
-                     query_str in (p['city'] if 'city' in p.keys() else '').lower())
+                     query_str in (post['locality'] or '').lower() or
+                     query_str in (post['city'] or '').lower() or
+                     query_str in (post['community_name'] or '').lower())
             if not match:
                 continue
 
-        if p['type'] == 'PROPOSAL': continue
-        is_issue = p['type'] == 'ISSUE'
+        if post['type'] == 'PROPOSAL':
+            continue
+        if not is_valid_coord_pair(post['lat'], post['lng']):
+            continue
+        p_lat = float(post['lat'])
+        p_lng = float(post['lng'])
         items.append({
-            'id': p['tracking_id'],
-            'db_id': p['id'],
-            'tracking_id': p['tracking_id'],
-            'type': p['type'],
-            'title': p['title'],
-            'category': p['category'],
-            'location': pub_loc,  # Public approximate civic location / landmark only (never exposes private residential address)
-            'locality': p['locality'] if 'locality' in p.keys() else 'Sector 12',
-            'city': p['city'] if 'city' in p.keys() else 'Noida',
-            'lat': round(float(p['lat']), 3),
-            'lng': round(float(p['lng']), 3),
-            'status': p['status'],
-            'support_count': p['support_count'],
-            'author_name': p['author_name'],
-            'created_at': p['created_at'],
-            'community_id': p['community_id'],
-            'pin_color': '#ef4444' if is_issue else '#3b82f6'  # Red for issue, Blue for proposal
+            'id': post['tracking_id'],
+            'db_id': post['id'],
+            'tracking_id': post['tracking_id'],
+            'type': post['type'],
+            'title': post['title'],
+            'category': post['category'],
+            'community_name': post['community_name'],
+            'location': pub_loc,
+            'locality': post['locality'] or '',
+            'city': post['city'] or '',
+            'lat': round(p_lat, 3),
+            'lng': round(p_lng, 3),
+            'status': post['status'],
+            'support_count': post['support_count'],
+            'author_name': post['author_name'],
+            'created_at': post['created_at'],
+            'community_id': post['community_id'],
+            'pin_color': '#ef4444'
         })
 
     return jsonify(items)
@@ -1697,20 +2003,20 @@ def get_recent_activities():
     p = db_layer.ph()
     conn = db()
     user = get_current_user()
-    query = '''
-        SELECT a.*, c.name as community_name
+    query = f'''
+        SELECT a.*, {POST_COMM_NAME_SQL}
         FROM complaint_activities a
         JOIN posts p ON a.tracking_id = p.tracking_id
-        JOIN communities c ON p.community_id = c.id
+        LEFT JOIN communities c ON p.community_id = c.id
         WHERE 1=1
     '''
     params = []
 
-    if user and user.get('role') not in ('Authority', 'Admin') and user_has_any_community(conn, user['id']):
-        query += f' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
+    if user and user_has_any_community(conn, user['id']):
+        query += f' AND (p.community_id IS NULL OR p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p}))'
         params.append(user['id'])
-    elif not user or (user.get('role') not in ('Authority', 'Admin')):
-        query += " AND c.status='Approved'"
+    else:
+        query += " AND (p.community_id IS NULL OR c.status != 'Rejected')"
 
     query += ' ORDER BY a.id DESC LIMIT 6'
     rows = conn.execute(query, params).fetchall()
@@ -1732,50 +2038,38 @@ def get_stats():
     conn = db()
     user = get_current_user()
 
-    posts_query = 'SELECT p.* FROM posts p JOIN communities c ON p.community_id = c.id WHERE 1=1'
-    inits_query = 'SELECT i.* FROM initiatives i JOIN communities c ON i.community_id = c.id WHERE 1=1'
-    vol_query = '''
-        SELECT SUM(iv.hours_logged) AS total_hours
-        FROM initiative_volunteers iv
-        JOIN initiatives i ON i.id=iv.initiative_id
-        JOIN communities c ON i.community_id = c.id
-        WHERE 1=1
-    '''
-    params = []
+    posts_query = 'SELECT p.* FROM posts p LEFT JOIN communities c ON p.community_id = c.id WHERE 1=1'
+    # Initiatives are society-wide unless filtered to a specific community.
+    inits_query = 'SELECT i.* FROM initiatives i LEFT JOIN communities c ON i.community_id = c.id WHERE 1=1'
+    posts_params = []
+    inits_params = []
 
     if community_id is not None:
         posts_query += f' AND p.community_id={p}'
         inits_query += f' AND i.community_id={p}'
-        vol_query += f' AND i.community_id={p}'
-        params.append(community_id)
+        posts_params.append(community_id)
+        inits_params.append(community_id)
     else:
-        if user and user.get('role') not in ('Authority', 'Admin') and user_has_any_community(conn, user['id']):
-            posts_query += f' AND p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
-            inits_query += f' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
-            vol_query += f' AND i.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p})'
-            params.append(user['id'])
-        elif not user or (user.get('role') not in ('Authority', 'Admin')):
-            posts_query += " AND c.status='Approved'"
-            inits_query += " AND c.status='Approved'"
-            vol_query += " AND c.status='Approved'"
+        if user and user_has_any_community(conn, user['id']):
+            posts_query += f' AND (p.community_id IS NULL OR p.community_id IN (SELECT community_id FROM user_communities WHERE user_id={p}))'
+            posts_params.append(user['id'])
+        else:
+            posts_query += " AND (p.community_id IS NULL OR c.status NOT IN ('Rejected', 'Archived'))"
 
-    posts = [calculate_priority_and_sla(dict(r)) for r in conn.execute(posts_query, params).fetchall()]
-    inits = conn.execute(inits_query, params).fetchall()
-    volunteers = conn.execute(vol_query, params).fetchone()
+    posts = [calculate_priority_and_sla(dict(r)) for r in conn.execute(posts_query, posts_params).fetchall()]
+    inits = conn.execute(inits_query, inits_params).fetchall()
     conn.close()
 
-    active_issues = sum(1 for p in posts if p['type'] == 'ISSUE' and p['status'] not in ('Closed', 'Resolved'))
+    active_issues = sum(1 for post in posts if post['type'] == 'ISSUE' and post['status'] not in ('Closed', 'Resolved'))
     active_inits = sum(1 for i in inits if i['status'] in ('Scheduled', 'Ongoing'))
-    pending_perms = sum(1 for p in posts if p.get('permission_status') == 'Requested' or p['status'] in ('Needs Review', 'Under Review'))
-    total_volunteering_hours = round(volunteers['total_hours'] or 0.0, 1)
+    pending_perms = sum(1 for post in posts if post['status'] in ('Needs Review', 'Under Review', 'Open', 'Proposed'))
 
     return jsonify({
         'active_issues': active_issues,
         'active_initiatives': active_inits,
         'pending_permissions': pending_perms,
-        'volunteering_hours': total_volunteering_hours,
         'total_posts': len(posts),
-        'overdue_issues': sum(1 for p in posts if p.get('is_overdue'))
+        'overdue_issues': sum(1 for post in posts if post.get('is_overdue'))
     })
 
 
@@ -1789,7 +2083,7 @@ def get_user_impact():
     p = db_layer.ph()
     conn = db()
     v_rows = conn.execute(f'''
-        SELECT iv.*, i.title, i.category, i.date_time, i.location
+        SELECT iv.id, iv.initiative_id, iv.user_id, iv.joined_at, i.title, i.category, i.date_time, i.location
         FROM initiative_volunteers iv
         JOIN initiatives i ON iv.initiative_id = i.id
         WHERE iv.user_id={p}
@@ -1804,14 +2098,19 @@ def get_user_impact():
     created_rows = conn.execute(f'SELECT * FROM posts WHERE author_id={p}', (user_id,)).fetchall()
     conn.close()
 
-    total_hours = sum(r['hours_logged'] for r in v_rows)
+    total_actions = len(v_rows) + len(supported_rows) + len(created_rows)
+    if total_actions >= 5:
+        impact_level = 'Community Champion'
+    elif total_actions > 0:
+        impact_level = 'Active Contributor'
+    else:
+        impact_level = 'New Member'
     return jsonify({
-        'volunteering_hours': round(total_hours, 1),
         'initiatives_joined': len(v_rows),
         'issues_supported': len(supported_rows),
         'posts_created': len(created_rows),
         'volunteered_initiatives': [dict(r) for r in v_rows],
-        'impact_level': 'Community Champion (Top 10%)' if total_hours >= 5 else 'Active Contributor'
+        'impact_level': impact_level
     })
 
 
@@ -1821,42 +2120,12 @@ def get_user_impact():
 
 @app.post('/api/appointments')
 def create_appointment():
-    if not get_current_user():
-        return jsonify({'error': 'Authentication required. Please sign in to book an appointment.'}), 401
-    data = request.get_json(force=True)
-    if not all(str(data.get(k, '')).strip() for k in ('department', 'date', 'time')):
-        return jsonify({'error': 'Please select department, date and time'}), 400
-    ref = 'APT-' + str(uuid.uuid4().int)[-6:]
-    p = db_layer.ph()
-    conn = db()
-    conn.execute(f'INSERT INTO appointments(reference_id,department,date,time,purpose,created_at) VALUES({p},{p},{p},{p},{p},{p})',
-                 (ref, data['department'], data['date'], data['time'], data.get('purpose', ''), datetime.now().isoformat(timespec='minutes')))
-    conn.commit()
-    conn.close()
-    return jsonify({'reference_id': ref}), 201
+    return jsonify({'error': 'Municipal appointment booking is coming soon and is currently disabled.'}), 501
 
 
 @app.post('/api/payments')
 def create_payment():
-    if not get_current_user():
-        return jsonify({'error': 'Authentication required. Please sign in to record a service payment.'}), 401
-    data = request.get_json(force=True)
-    if not str(data.get('reference_no', '')).strip():
-        return jsonify({'error': 'Enter a reference number'}), 400
-    try:
-        amount = float(data.get('amount', 0))
-    except Exception:
-        return jsonify({'error': 'Enter a valid amount'}), 400
-    if amount <= 0:
-        return jsonify({'error': 'Amount must be greater than zero'}), 400
-    receipt = 'RCPT-' + str(uuid.uuid4().int)[-6:]
-    p = db_layer.ph()
-    conn = db()
-    conn.execute(f'INSERT INTO payments(receipt_id,service,reference_no,amount,created_at) VALUES({p},{p},{p},{p},{p})',
-                 (receipt, data.get('service', 'Municipal Service'), data['reference_no'].strip(), amount, datetime.now().isoformat(timespec='minutes')))
-    conn.commit()
-    conn.close()
-    return jsonify({'receipt_id': receipt}), 201
+    return jsonify({'error': 'Municipal service payments are coming soon and are currently disabled.'}), 501
 
 
 @app.cli.command('init-db')
@@ -1882,25 +2151,31 @@ def seed_demo_command():
     print('Demo data seeded.')
 
 
-@app.cli.command('promote-authority')
-@click.argument('email')
-def promote_authority_command(email):
-    """Safely promote an existing registered account to the Authority role."""
-    target_email = str(email or '').strip().lower()
-    if not EMAIL_RE.match(target_email):
-        raise SystemExit(f'Invalid email address: {email}')
+@app.cli.command('cleanup-empty-communities')
+def cleanup_empty_communities_command():
+    """Archive empty communities whose 24-hour deletion grace period has expired."""
+    now_utc = utc_now()
     p = db_layer.ph()
     conn = db()
     try:
-        user = conn.execute(f'SELECT id, role FROM users WHERE email={p}', (target_email,)).fetchone()
-        if not user:
-            raise SystemExit(f'No registered user found with email: {target_email}')
-        if user['role'] == 'Authority':
-            print(f'{target_email} already has the Authority role.')
-            return
-        conn.execute(f"UPDATE users SET role='Authority' WHERE id={p}", (user['id'],))
+        rows = conn.execute('''
+            SELECT id, name, deletion_scheduled_at FROM communities
+            WHERE status NOT IN ('Rejected', 'Archived')
+              AND member_count = 0
+              AND deletion_scheduled_at IS NOT NULL
+              AND deletion_scheduled_at != ''
+        ''').fetchall()
+        archived = 0
+        for row in rows:
+            scheduled_dt = parse_scheduled_utc(row['deletion_scheduled_at'])
+            if not scheduled_dt or scheduled_dt > now_utc:
+                continue
+            cnt = conn.execute(f'SELECT COUNT(DISTINCT user_id) as cnt FROM user_communities WHERE community_id={p}', (row['id'],)).fetchone()
+            if (cnt['cnt'] if cnt else 0) == 0:
+                archive_community_safely(conn, row['id'])
+                archived += 1
         conn.commit()
-        print(f'Promoted {target_email} to Authority.')
+        print(f'Archived {archived} expired empty community(ies).')
     finally:
         conn.close()
 

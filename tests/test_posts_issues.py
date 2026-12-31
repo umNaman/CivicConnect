@@ -42,26 +42,71 @@ def test_issue_lifecycle_privacy_and_permissions(seeded_client):
     guest_view = seeded_client.get(f'/api/posts/{tid}').get_json()
     assert guest_view['exact_location'] is None
     assert guest_view['public_location'] == 'Near Park, Sector 12'
+    assert guest_view['community_name'] == 'Green Park Society'
 
-    # Representative forwards issue
+    # Authority/Representative triage endpoint is removed
     seeded_client.post('/api/auth/login', json={'email': 'priya@civic.org', 'password': 'password123'})
-    fwd = seeded_client.put(f'/api/posts/{tid}', json={'status': 'Forwarded to Authority'})
-    assert fwd.status_code == 200
-
-    # Cross-community Representative cannot moderate community 2
-    seeded_client.post('/api/communities/join', json={'community_id': 2})
-    cross = seeded_client.put('/api/posts/SCP-1055', json={'status': 'Forwarded to Authority'})
-    assert cross.status_code == 403
-
-    # Authority assigns, progresses, and resolves (requires proof)
+    assert seeded_client.put(f'/api/posts/{tid}', json={'status': 'Forwarded to Authority'}).status_code == 404
     seeded_client.post('/api/auth/login', json={'email': 'inspector@civic.org', 'password': 'password123'})
-    assert seeded_client.put(f'/api/posts/{tid}', json={'status': 'Assigned'}).status_code == 200
-    assert seeded_client.put(f'/api/posts/{tid}', json={'status': 'In Progress'}).status_code == 200
-    assert seeded_client.put(f'/api/posts/{tid}', json={'status': 'Resolved'}).status_code == 400
-    assert seeded_client.put(f'/api/posts/{tid}', json={'status': 'Resolved', 'after_image': 'https://example.com/fixed.jpg'}).status_code == 200
+    assert seeded_client.put(f'/api/posts/{tid}', json={'status': 'Resolved', 'after_image': 'https://example.com/fixed.jpg'}).status_code == 404
 
-    # Original author verifies resolution -> Closed
+
+def test_general_public_issue_and_community_feed_scoping(seeded_client):
+    # Resident with zero communities can immediately publish a General Public issue
+    seeded_client.post('/api/auth/register', json={
+        'name': 'Solo Resident',
+        'email': 'solo@example.com',
+        'password': 'password123',
+    })
+    pub = seeded_client.post('/api/posts', json={
+        'type': 'ISSUE',
+        'title': 'Broken Streetlight Near Metro',
+        'description': 'Dark footpath outside station',
+        'category': 'Electricity',
+        'public_location': 'Indirapuram Metro Gate',
+        'lat': 28.6415,
+        'lng': 77.3714,
+    })
+    assert pub.status_code == 201
+    tid = pub.get_json()['tracking_id']
+    pid = pub.get_json()['id']
+
+    # Visible in public scope, all scope, single detail, stats, and map
+    detail = seeded_client.get(f'/api/posts/{tid}').get_json()
+    assert detail['community_id'] is None
+    assert detail['community_name'] == 'General Public'
+    assert any(p['tracking_id'] == tid for p in seeded_client.get('/api/posts?scope=public').get_json())
+    assert any(p['tracking_id'] == tid for p in seeded_client.get('/api/posts?scope=all').get_json())
+    assert any(i.get('tracking_id') == tid for i in seeded_client.get('/api/map-items?scope=public').get_json())
+    assert seeded_client.get('/api/stats').get_json()['active_issues'] >= 1
+
+    # Another Resident who only follows Community 1 can support & comment on General Public issue
     seeded_client.post('/api/auth/login', json={'email': 'naman@civic.org', 'password': 'password123'})
-    ver = seeded_client.post(f'/api/posts/{tid}/verify', json={'verification': 'resolved'})
-    assert ver.status_code == 200
-    assert ver.get_json()['status'] == 'Closed'
+    assert seeded_client.post(f'/api/posts/{tid}/support').status_code == 200
+    assert seeded_client.post(f'/api/posts/{pid}/comments', json={'content': 'Affected too!'}).status_code == 201
+
+    # Default feed (scope=following) includes followed communities (1, 2) AND General Public (None), excludes Community 3
+    default_feed = seeded_client.get('/api/posts').get_json()
+    assert all(p['community_id'] in (1, 2, None) for p in default_feed)
+    assert any(p['tracking_id'] == tid for p in default_feed)
+    assert not any(p['community_id'] == 3 for p in default_feed)
+
+    # Map scope=following matches identical visibility rules
+    map_following = seeded_client.get('/api/map-items?scope=following').get_json()
+    map_issues = [i for i in map_following if i['type'] == 'ISSUE']
+    assert all(i['community_id'] in (1, 2, None) for i in map_issues)
+    assert any(i.get('tracking_id') == tid for i in map_issues)
+
+    # Closest sorting keeps null-coord items last instead of treating them as (0, 0)
+    no_coord = seeded_client.post('/api/posts', json={
+        'type': 'ISSUE',
+        'title': 'No Coords Public Issue',
+        'description': 'Manual text only',
+        'category': 'Roads',
+        'public_location': 'Local Lane',
+    })
+    nc_tid = no_coord.get_json()['tracking_id']
+    sorted_pub = seeded_client.get('/api/posts?scope=public&sort=closest&lat=28.641&lng=77.371').get_json()
+    assert sorted_pub[0]['tracking_id'] == tid
+    assert sorted_pub[-1]['tracking_id'] == nc_tid
+    assert sorted_pub[-1]['distance_km'] is None
